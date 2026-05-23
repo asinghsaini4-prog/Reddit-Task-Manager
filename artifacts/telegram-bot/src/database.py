@@ -10,7 +10,7 @@ DB_PATH = os.path.join(os.path.dirname(__file__), "..", "bot.db")
 
 
 async def init_db():
-    """Create all tables if they don't exist yet."""
+    """Create all tables and apply any missing column migrations."""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.executescript("""
             -- Users who have applied or been approved/rejected
@@ -18,22 +18,26 @@ async def init_db():
                 telegram_id     INTEGER PRIMARY KEY,
                 username        TEXT,
                 reddit_profile  TEXT,
-                cqs_proof       TEXT,       -- URL or file_id of screenshot
+                cqs_proof       TEXT,
                 status          TEXT DEFAULT 'pending',  -- pending / approved / rejected
-                reddit_accounts INTEGER DEFAULT 1,       -- 1 or 2 approved Reddit accounts
+                reddit_accounts INTEGER DEFAULT 1,
                 created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
-            -- Tasks posted by admins
+            -- Tasks (drafts or live)
             CREATE TABLE IF NOT EXISTS tasks (
-                id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                type            TEXT,       -- 'comment' or 'post'
-                description     TEXT,
-                reddit_url      TEXT,       -- target Reddit URL for the task
-                message_id      INTEGER,    -- Telegram message ID in the channel
-                chat_id         INTEGER,    -- Telegram chat/channel ID
-                status          TEXT DEFAULT 'open',    -- open / claimed / completed
-                created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                type              TEXT,           -- 'comment' or 'post'
+                description       TEXT,           -- shown publicly in channel
+                reddit_url        TEXT,           -- target Reddit thread URL
+                target_channel    TEXT,           -- e.g. @mychannel or -1001234
+                random_comment    TEXT,           -- initial dummy comment workers post first
+                real_content      TEXT,           -- actual edit content, revealed after timer
+                edit_after_hours  REAL DEFAULT 8, -- hours after claim before edit is revealed
+                message_id        INTEGER,        -- Telegram message ID in channel (set after send)
+                chat_id           INTEGER,        -- Telegram chat ID (set after send)
+                status            TEXT DEFAULT 'draft',  -- draft / open / claimed / completed
+                created_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
             -- Claims made by approved users
@@ -42,8 +46,10 @@ async def init_db():
                 task_id         INTEGER REFERENCES tasks(id),
                 telegram_id     INTEGER REFERENCES users(telegram_id),
                 claimed_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                edit_due_at     TIMESTAMP,      -- when worker should edit their comment
+                edit_notified   INTEGER DEFAULT 0,  -- 1 once the edit reminder was sent
                 completed_at    TIMESTAMP,
-                submission_url  TEXT,       -- Reddit link submitted after completion
+                submission_url  TEXT,
                 status          TEXT DEFAULT 'claimed'  -- claimed / completed
             );
 
@@ -58,6 +64,23 @@ async def init_db():
             );
         """)
         await db.commit()
+
+        # ── Safe migrations for existing databases ──────────────────────────
+        # Add any columns that were introduced after the initial schema.
+        migrations = [
+            ("tasks",  "target_channel",   "TEXT"),
+            ("tasks",  "random_comment",   "TEXT"),
+            ("tasks",  "real_content",     "TEXT"),
+            ("tasks",  "edit_after_hours", "REAL DEFAULT 8"),
+            ("claims", "edit_due_at",      "TIMESTAMP"),
+            ("claims", "edit_notified",    "INTEGER DEFAULT 0"),
+        ]
+        for table, col, col_type in migrations:
+            try:
+                await db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}")
+                await db.commit()
+            except Exception:
+                pass  # column already exists — that's fine
 
 
 # ── User helpers ──────────────────────────────────────────────────────────────
@@ -96,8 +119,7 @@ async def get_pending_users() -> list[dict]:
         async with db.execute(
             "SELECT * FROM users WHERE status = 'pending' ORDER BY created_at"
         ) as cur:
-            rows = await cur.fetchall()
-            return [dict(r) for r in rows]
+            return [dict(r) for r in await cur.fetchall()]
 
 
 async def set_user_status(telegram_id: int, status: str,
@@ -105,8 +127,7 @@ async def set_user_status(telegram_id: int, status: str,
     """Approve or reject a user. Also sets the number of Reddit accounts."""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
-            UPDATE users
-            SET status = ?, reddit_accounts = ?
+            UPDATE users SET status = ?, reddit_accounts = ?
             WHERE telegram_id = ?
         """, (status, reddit_accounts, telegram_id))
         await db.commit()
@@ -123,23 +144,38 @@ async def get_approved_users() -> list[dict]:
 
 # ── Task helpers ──────────────────────────────────────────────────────────────
 
-async def create_task(task_type: str, description: str,
-                      reddit_url: str) -> int:
-    """Insert a new task and return its ID."""
+async def create_task(task_type: str, description: str, reddit_url: str,
+                      target_channel: str, random_comment: str,
+                      real_content: str, edit_after_hours: float) -> int:
+    """Insert a new draft task and return its ID."""
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("""
-            INSERT INTO tasks (type, description, reddit_url)
-            VALUES (?, ?, ?)
-        """, (task_type, description, reddit_url))
+            INSERT INTO tasks
+                (type, description, reddit_url, target_channel,
+                 random_comment, real_content, edit_after_hours, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'draft')
+        """, (task_type, description, reddit_url, target_channel,
+              random_comment, real_content, edit_after_hours))
         await db.commit()
         return cur.lastrowid
 
 
+async def get_draft_tasks() -> list[dict]:
+    """Return all tasks that are still in draft (not yet posted to channel)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM tasks WHERE status = 'draft' ORDER BY created_at"
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
 async def set_task_message(task_id: int, message_id: int, chat_id: int):
-    """Store the Telegram message ID once the task is posted."""
+    """Store the Telegram message ID once the task is posted to a channel."""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
-            UPDATE tasks SET message_id = ?, chat_id = ? WHERE id = ?
+            UPDATE tasks SET message_id = ?, chat_id = ?, status = 'open'
+            WHERE id = ?
         """, (message_id, chat_id, task_id))
         await db.commit()
 
@@ -162,13 +198,28 @@ async def set_task_status(task_id: int, status: str):
         await db.commit()
 
 
+async def delete_draft_task(task_id: int):
+    """Remove a draft task (before it's been posted)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "DELETE FROM tasks WHERE id = ? AND status = 'draft'", (task_id,)
+        )
+        await db.commit()
+
+
 # ── Claim helpers ─────────────────────────────────────────────────────────────
 
-async def create_claim(task_id: int, telegram_id: int) -> int:
+async def create_claim(task_id: int, telegram_id: int,
+                       edit_due_at: str) -> int:
+    """
+    Create a claim and record when the edit reminder should fire.
+    edit_due_at is an ISO datetime string (UTC).
+    """
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("""
-            INSERT INTO claims (task_id, telegram_id) VALUES (?, ?)
-        """, (task_id, telegram_id))
+            INSERT INTO claims (task_id, telegram_id, edit_due_at)
+            VALUES (?, ?, ?)
+        """, (task_id, telegram_id, edit_due_at))
         await db.commit()
         return cur.lastrowid
 
@@ -196,6 +247,33 @@ async def recent_claims_count(telegram_id: int, minutes: int = 30) -> int:
             return row[0] if row else 0
 
 
+async def get_due_edit_claims() -> list[dict]:
+    """
+    Return all claims where the edit timer has elapsed but the
+    edit reminder has not yet been sent.
+    """
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("""
+            SELECT c.*, t.real_content, t.reddit_url, t.description
+            FROM claims c
+            JOIN tasks t ON t.id = c.task_id
+            WHERE c.status = 'claimed'
+              AND c.edit_notified = 0
+              AND c.edit_due_at <= datetime('now')
+        """) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
+async def mark_edit_notified(claim_id: int):
+    """Mark that the edit reminder has been sent for this claim."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE claims SET edit_notified = 1 WHERE id = ?", (claim_id,)
+        )
+        await db.commit()
+
+
 async def complete_claim(task_id: int, telegram_id: int,
                          submission_url: str):
     """Mark a claim as completed and append to the log."""
@@ -208,7 +286,6 @@ async def complete_claim(task_id: int, telegram_id: int,
             WHERE task_id = ? AND telegram_id = ?
         """, (submission_url, task_id, telegram_id))
 
-        # Fetch username for the log
         async with db.execute(
             "SELECT username FROM users WHERE telegram_id = ?", (telegram_id,)
         ) as cur:

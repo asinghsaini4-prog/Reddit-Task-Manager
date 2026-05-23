@@ -1,10 +1,11 @@
 """
 User-facing handlers:
-  /start        — welcome message
-  /verify       — submit Reddit profile + CQS proof
-  /tasks        — list open tasks (approved users only)
-  /submit       — submit completed Reddit link
-  /mystatus     — check own verification status
+  /start       — welcome message
+  /verify      — submit Reddit profile + CQS proof (2-step conversation)
+  /mystatus    — check own verification status
+  /tasks       — list open tasks (approved users only)
+  /submit      — submit completed Reddit link
+  /cancel      — cancel current conversation
 
 Callback queries:
   claim_<task_id>  — claim an open task
@@ -12,6 +13,8 @@ Callback queries:
 
 import math
 import datetime
+import aiosqlite
+
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     ContextTypes, CommandHandler, MessageHandler,
@@ -103,9 +106,8 @@ async def received_reddit(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def received_cqs(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Accept either a photo or a text/URL
     if update.message.photo:
-        cqs_proof = update.message.photo[-1].file_id  # highest resolution
+        cqs_proof = update.message.photo[-1].file_id
     elif update.message.text:
         cqs_proof = update.message.text.strip()
     else:
@@ -114,14 +116,14 @@ async def received_cqs(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return ASK_CQS
 
-    user = update.effective_user
+    user          = update.effective_user
     reddit_profile = context.user_data.get("reddit_profile", "")
 
     await db.upsert_user(
-        telegram_id=user.id,
-        username=user.username or user.first_name,
-        reddit_profile=reddit_profile,
-        cqs_proof=cqs_proof
+        telegram_id   = user.id,
+        username      = user.username or user.first_name,
+        reddit_profile = reddit_profile,
+        cqs_proof     = cqs_proof
     )
 
     await update.message.reply_text(
@@ -129,56 +131,45 @@ async def received_cqs(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode=ParseMode.HTML
     )
 
-    # Notify admin
+    # Notify admin with buttons
+    cqs_display = cqs_proof if not cqs_proof.startswith("AgA") else "(photo below)"
     await context.bot.send_message(
-        chat_id=ADMIN_ID,
-        text=(
+        chat_id    = ADMIN_ID,
+        text       = (
             f"🆕 <b>New verification request</b>\n\n"
             f"👤 User: @{user.username or user.first_name} (ID: <code>{user.id}</code>)\n"
             f"🔗 Reddit: {reddit_profile}\n"
-            f"🧾 CQS proof: {cqs_proof if not cqs_proof.startswith('AgA') else '(photo, see below)'}"
+            f"🧾 CQS: {cqs_display}"
         ),
-        parse_mode=ParseMode.HTML
+        parse_mode = ParseMode.HTML
     )
 
-    # If proof is a photo file_id, also forward the photo to admin
     if update.message.photo:
         await context.bot.send_photo(
-            chat_id=ADMIN_ID,
-            photo=cqs_proof,
-            caption=f"CQS screenshot from user ID {user.id}"
+            chat_id = ADMIN_ID,
+            photo   = cqs_proof,
+            caption = f"CQS screenshot from user ID {user.id}"
         )
 
-    # Show admin action buttons
     keyboard = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton(
-                "✅ Approve (1 account)",
-                callback_data=f"approve1_{user.id}"
-            ),
-            InlineKeyboardButton(
-                "✅✅ Approve (2 accounts)",
-                callback_data=f"approve2_{user.id}"
-            ),
+            InlineKeyboardButton("✅ Approve (1 account)",  callback_data=f"approve1_{user.id}"),
+            InlineKeyboardButton("✅✅ Approve (2 accounts)", callback_data=f"approve2_{user.id}"),
         ],
-        [
-            InlineKeyboardButton(
-                "❌ Reject",
-                callback_data=f"reject_{user.id}"
-            )
-        ]
+        [InlineKeyboardButton("❌ Reject", callback_data=f"reject_{user.id}")]
     ])
     await context.bot.send_message(
-        chat_id=ADMIN_ID,
-        text=f"What would you like to do with this user?",
-        reply_markup=keyboard
+        chat_id      = ADMIN_ID,
+        text         = "What would you like to do with this user?",
+        reply_markup = keyboard
     )
-
     return ConversationHandler.END
 
 
 async def verify_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Verification cancelled. Use /verify to try again.")
+    await update.message.reply_text(
+        "Verification cancelled. Use /verify to try again."
+    )
     return ConversationHandler.END
 
 
@@ -191,15 +182,17 @@ async def cmd_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    async with __import__("aiosqlite").connect(db.DB_PATH) as conn:
-        conn.row_factory = __import__("aiosqlite").Row
+    async with aiosqlite.connect(db.DB_PATH) as conn:
+        conn.row_factory = aiosqlite.Row
         async with conn.execute(
             "SELECT * FROM tasks WHERE status = 'open' ORDER BY created_at DESC LIMIT 10"
         ) as cur:
             open_tasks = [dict(r) for r in await cur.fetchall()]
 
     if not open_tasks:
-        await update.message.reply_text("📭 No open tasks right now. Check back soon!")
+        await update.message.reply_text(
+            "📭 No open tasks right now. Check back soon!"
+        )
         return
 
     for task in open_tasks:
@@ -208,103 +201,101 @@ async def cmd_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]])
         await update.message.reply_text(
             messages.task_message(task, status="open"),
-            parse_mode=ParseMode.HTML,
-            reply_markup=keyboard
+            parse_mode   = ParseMode.HTML,
+            reply_markup = keyboard
         )
 
 
 # ── Claim callback ────────────────────────────────────────────────────────────
 async def callback_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
+    query   = update.callback_query
     await query.answer()
 
-    user = update.effective_user
+    user    = update.effective_user
     task_id = int(query.data.split("_")[1])
 
-    # Must be approved
+    # Must be an approved worker
     user_row = await db.get_user(user.id)
     if not user_row or user_row["status"] != "approved":
-        await query.answer(
-            "🚫 You are not an approved worker.", show_alert=True
-        )
+        await query.answer("🚫 You are not an approved worker.", show_alert=True)
         return
 
-    # Check task still open
+    # Task must still be open
     task = await db.get_task(task_id)
     if not task or task["status"] != "open":
         await query.answer("This task is no longer available.", show_alert=True)
         return
 
-    # Rate-limit check
+    # Rate-limit: compare recent claims to their approved account count
     reddit_accounts = user_row.get("reddit_accounts", 1)
-    recent = await db.recent_claims_count(user.id, CLAIM_COOLDOWN_MINUTES)
+    recent          = await db.recent_claims_count(user.id, CLAIM_COOLDOWN_MINUTES)
 
     if recent >= reddit_accounts:
-        if reddit_accounts == 1:
-            # Calculate minutes left in cooldown
-            async with __import__("aiosqlite").connect(db.DB_PATH) as conn:
-                async with conn.execute("""
-                    SELECT claimed_at FROM claims
-                    WHERE telegram_id = ?
-                    ORDER BY claimed_at DESC LIMIT 1
-                """, (user.id,)) as cur:
-                    row = await cur.fetchone()
-                if row:
-                    claimed_at = datetime.datetime.fromisoformat(row[0])
-                    elapsed = (datetime.datetime.utcnow() - claimed_at).total_seconds() / 60
-                    remaining = math.ceil(CLAIM_COOLDOWN_MINUTES - elapsed)
-                    await query.answer(
-                        f"⏳ Wait {remaining} more minute(s) before claiming again.",
-                        show_alert=True
-                    )
-                else:
-                    await query.answer(messages.claim_limit_reached(), show_alert=True)
+        # Calculate how many minutes are left in the cooldown window
+        async with aiosqlite.connect(db.DB_PATH) as conn:
+            async with conn.execute("""
+                SELECT claimed_at FROM claims
+                WHERE telegram_id = ?
+                ORDER BY claimed_at DESC LIMIT 1
+            """, (user.id,)) as cur:
+                row = await cur.fetchone()
+        if row:
+            claimed_at = datetime.datetime.fromisoformat(row[0])
+            elapsed    = (datetime.datetime.utcnow() - claimed_at).total_seconds() / 60
+            remaining  = math.ceil(CLAIM_COOLDOWN_MINUTES - elapsed)
+            await query.answer(
+                f"⏳ Wait {remaining} more minute(s) before claiming again.",
+                show_alert=True
+            )
         else:
             await query.answer(messages.claim_limit_reached(), show_alert=True)
         return
 
-    # Claim it
-    await db.create_claim(task_id, user.id)
+    # Calculate the edit deadline (UTC ISO string)
+    edit_after_hours = task.get("edit_after_hours") or 8
+    edit_due_at = (
+        datetime.datetime.utcnow()
+        + datetime.timedelta(hours=edit_after_hours)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+
+    # Record the claim
+    await db.create_claim(task_id, user.id, edit_due_at)
     await db.set_task_status(task_id, "claimed")
 
-    # Edit the channel message to show "claimed"
+    # Edit the public channel message to show "claimed" (no username visible)
     if task.get("message_id") and task.get("chat_id"):
         try:
             await context.bot.edit_message_text(
-                chat_id=task["chat_id"],
-                message_id=task["message_id"],
-                text=messages.task_message(task, status="claimed"),
-                parse_mode=ParseMode.HTML
+                chat_id    = task["chat_id"],
+                message_id = task["message_id"],
+                text       = messages.task_message(task, status="claimed"),
+                parse_mode = ParseMode.HTML
             )
         except Exception:
-            pass  # message may not be editable (e.g. too old)
+            pass
 
-    await query.answer("✅ Task claimed! Now complete it and use /submit to send the link.", show_alert=True)
-
-    # DM the user instructions
-    await context.bot.send_message(
-        chat_id=user.id,
-        text=(
-            f"✅ <b>You claimed Task #{task_id}!</b>\n\n"
-            f"📋 {task['description']}\n"
-            f"🔗 Target: {task['reddit_url']}\n\n"
-            f"Once done, reply with:\n"
-            f"<code>/submit {task_id} https://reddit.com/r/.../your-comment</code>"
-        ),
-        parse_mode=ParseMode.HTML
+    await query.answer(
+        "✅ Task claimed! Check your DMs for instructions.", show_alert=True
     )
 
-    # Notify admin (worker username only visible here)
+    # DM the worker with the random comment and edit timer info
     await context.bot.send_message(
-        chat_id=ADMIN_ID,
-        text=messages.task_message_admin_note(task, user.username or user.first_name),
-        parse_mode=ParseMode.HTML
+        chat_id    = user.id,
+        text       = messages.claim_instructions(task, edit_after_hours),
+        parse_mode = ParseMode.HTML
+    )
+
+    # Notify admin privately with the worker's username
+    await context.bot.send_message(
+        chat_id    = ADMIN_ID,
+        text       = messages.task_message_admin_note(task, user.username or user.first_name),
+        parse_mode = ParseMode.HTML
     )
 
 
 # ── /submit ───────────────────────────────────────────────────────────────────
 async def cmd_submit(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
+    user     = update.effective_user
     user_row = await db.get_user(user.id)
 
     if not user_row or user_row["status"] != "approved":
@@ -313,7 +304,6 @@ async def cmd_submit(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Expected: /submit <task_id> <reddit_url>
     args = context.args
     if len(args) < 2:
         await update.message.reply_text(
@@ -331,12 +321,10 @@ async def cmd_submit(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     submission_url = args[1].strip()
     if "reddit.com" not in submission_url:
-        await update.message.reply_text(
-            "❌ Please provide a valid Reddit URL."
-        )
+        await update.message.reply_text("❌ Please provide a valid Reddit URL.")
         return
 
-    task = await db.get_task(task_id)
+    task  = await db.get_task(task_id)
     if not task:
         await update.message.reply_text(f"❌ Task #{task_id} not found.")
         return
@@ -348,19 +336,20 @@ async def cmd_submit(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Mark completed
+    # Mark completed in DB
     await db.complete_claim(task_id, user.id, submission_url)
     await db.set_task_status(task_id, "completed")
 
-    # Edit channel message
+    # Update the channel message
     if task.get("message_id") and task.get("chat_id"):
         try:
             await context.bot.edit_message_text(
-                chat_id=task["chat_id"],
-                message_id=task["message_id"],
-                text=messages.task_message(task, status="completed",
-                                           submission_url=submission_url),
-                parse_mode=ParseMode.HTML
+                chat_id    = task["chat_id"],
+                message_id = task["message_id"],
+                text       = messages.task_message(
+                                 task, status="completed",
+                                 submission_url=submission_url),
+                parse_mode = ParseMode.HTML
             )
         except Exception:
             pass
@@ -373,34 +362,33 @@ async def cmd_submit(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Admin notification
     await context.bot.send_message(
-        chat_id=ADMIN_ID,
-        text=(
+        chat_id    = ADMIN_ID,
+        text       = (
             f"✅ <b>Task #{task_id} completed</b> by "
             f"@{user.username or user.first_name} (ID: <code>{user.id}</code>)\n"
             f"Submission: {submission_url}"
         ),
-        parse_mode=ParseMode.HTML
+        parse_mode = ParseMode.HTML
     )
 
 
 # ── Register all user handlers ────────────────────────────────────────────────
 def register(app):
     """Attach all user handlers to the Application."""
-    # /verify conversation
     app.add_handler(ConversationHandler(
-        entry_points=[CommandHandler("verify", cmd_verify)],
-        states={
+        entry_points = [CommandHandler("verify", cmd_verify)],
+        states = {
             ASK_REDDIT: [MessageHandler(filters.TEXT & ~filters.COMMAND, received_reddit)],
-            ASK_CQS: [
+            ASK_CQS:    [
                 MessageHandler(filters.PHOTO, received_cqs),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, received_cqs),
             ],
         },
-        fallbacks=[CommandHandler("cancel", verify_cancel)],
+        fallbacks = [CommandHandler("cancel", verify_cancel)],
     ))
 
-    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("start",    cmd_start))
     app.add_handler(CommandHandler("mystatus", cmd_mystatus))
-    app.add_handler(CommandHandler("tasks", cmd_tasks))
-    app.add_handler(CommandHandler("submit", cmd_submit))
+    app.add_handler(CommandHandler("tasks",    cmd_tasks))
+    app.add_handler(CommandHandler("submit",   cmd_submit))
     app.add_handler(CallbackQueryHandler(callback_claim, pattern=r"^claim_\d+$"))
