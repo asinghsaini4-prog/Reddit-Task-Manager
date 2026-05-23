@@ -114,6 +114,7 @@ async def init_db():
             ("claims",      "payment_status",    "TEXT DEFAULT 'pending'"),
             ("withdrawals", "upi_id",            "TEXT DEFAULT ''"),
             ("tasks",       "claiming_open",     "INTEGER DEFAULT 1"),
+            ("claims",      "dm_message_id",     "INTEGER"),
         ]
         for table, col, col_type in migrations:
             try:
@@ -498,6 +499,16 @@ async def get_due_edit_claims() -> list[dict]:
               AND c.edit_due_at <= datetime('now')
         """) as cur:
             return [dict(r) for r in await cur.fetchall()]
+
+
+async def set_claim_dm_message(claim_id: int, message_id: int):
+    """Store the Telegram message_id of the DM task card sent to the worker."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE claims SET dm_message_id = ? WHERE id = ?",
+            (message_id, claim_id)
+        )
+        await db.commit()
 
 
 async def mark_edit_notified(claim_id: int):

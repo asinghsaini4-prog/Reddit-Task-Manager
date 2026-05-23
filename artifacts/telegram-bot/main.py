@@ -35,25 +35,55 @@ async def check_edit_reminders(context) -> None:
     """
     due_claims = await db.get_due_edit_claims()
     for claim in due_claims:
+        task_id   = claim["task_id"]
+        worker_id = claim["telegram_id"]
         try:
-            await context.bot.send_message(
-                chat_id    = claim["telegram_id"],
-                text       = messages.edit_reminder(
-                                 task_id      = claim["task_id"],
-                                 real_content = claim["real_content"],
-                                 reddit_url   = claim["reddit_url"],
-                             ),
-                parse_mode = "HTML"
-            )
+            task = await db.get_task(task_id)
+
+            # Preferred: edit the original DM task card to show real content + keep button
+            dm_msg_id = claim.get("dm_message_id")
+            edited    = False
+            if dm_msg_id and task:
+                try:
+                    keyboard = InlineKeyboardMarkup([[
+                        InlineKeyboardButton(
+                            "✅ Task Done",
+                            callback_data=f"taskdone_{task_id}"
+                        )
+                    ]])
+                    await context.bot.edit_message_text(
+                        chat_id      = worker_id,
+                        message_id   = dm_msg_id,
+                        text         = messages.claim_dm_after_edit(
+                                           task, claim["real_content"]
+                                       ),
+                        parse_mode   = "HTML",
+                        reply_markup = keyboard
+                    )
+                    edited = True
+                except Exception:
+                    pass  # Fall through to sending a new DM
+
+            # Fallback: send a new DM reminder if editing failed
+            if not edited:
+                await context.bot.send_message(
+                    chat_id    = worker_id,
+                    text       = messages.edit_reminder(
+                                     task_id      = task_id,
+                                     real_content = claim["real_content"],
+                                     reddit_url   = claim["reddit_url"],
+                                 ),
+                    parse_mode = "HTML"
+                )
+
             await db.mark_edit_notified(claim["id"])
             logger.info(
-                "Edit reminder sent: task #%s → user %s",
-                claim["task_id"], claim["telegram_id"]
+                "Edit reminder sent: task #%s → user %s (edited=%s)",
+                task_id, worker_id, edited
             )
         except Exception as e:
             logger.warning(
-                "Could not send edit reminder to %s: %s",
-                claim["telegram_id"], e
+                "Could not send edit reminder to %s: %s", worker_id, e
             )
 
 

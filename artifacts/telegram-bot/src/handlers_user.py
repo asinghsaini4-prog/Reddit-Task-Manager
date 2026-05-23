@@ -34,8 +34,10 @@ from .config import ADMIN_ID, CLAIM_COOLDOWN_MINUTES
 from . import messages
 
 # ── Conversation states ───────────────────────────────────────────────────────
-ASK_REDDIT, ASK_CQS = 0, 1   # /verify
-ASK_UPI_ID          = 2       # /withdraw — step 1: user sends their UPI ID
+ASK_REDDIT, ASK_CQS  = 0, 1   # /verify
+ASK_UPI_ID           = 2       # /withdraw
+ASK_PROOF_URL        = 3       # taskdone — step 1: Reddit link
+ASK_PROOF_SCREENSHOT = 4       # taskdone — step 2: screenshot
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -572,16 +574,25 @@ async def callback_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-    await query.answer("✅ Task claimed! Check your DMs for instructions.", show_alert=True)
+    await query.answer("✅ Task claimed! Check your DMs for full details.", show_alert=True)
 
-    # DM worker: instructions + random comment to post first
-    await context.bot.send_message(
-        chat_id    = user.id,
-        text       = messages.claim_instructions(task, edit_after_hours),
-        parse_mode = ParseMode.HTML
+    # ── DM worker: full task card with "Task Done" button ─────────────────
+    dm_keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Task Done", callback_data=f"taskdone_{task_id}")
+    ]])
+    dm_msg = await context.bot.send_message(
+        chat_id      = user.id,
+        text         = messages.claim_dm_full(task, edit_after_hours),
+        parse_mode   = ParseMode.HTML,
+        reply_markup = dm_keyboard
     )
 
-    # Admin log (worker identity stays private)
+    # Store DM message_id so we can edit/delete it later
+    claim_row = await db.get_claim_for_task(task_id)
+    if claim_row:
+        await db.set_claim_dm_message(claim_row["id"], dm_msg.message_id)
+
+    # Admin log (worker identity stays private from public channel)
     await context.bot.send_message(
         chat_id    = ADMIN_ID,
         text       = (
@@ -597,7 +608,248 @@ async def callback_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# /submit
+# Task Done conversation  (button → Reddit link → screenshot → done)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def callback_taskdone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Entry point: worker taps '✅ Task Done' in their DM task card.
+    Removes the button to prevent double-submission, then asks for Reddit link.
+    """
+    query   = update.callback_query
+    await query.answer()
+
+    user    = update.effective_user
+    task_id = int(query.data.split("_")[1])
+
+    # Verify the user still owns an active claim on this task
+    claim = await db.get_claim_for_task(task_id)
+    if not claim or claim["telegram_id"] != user.id:
+        await query.answer(
+            "This task isn't your active claim.", show_alert=True
+        )
+        return ConversationHandler.END
+
+    # Disable the button so they can't tap it twice
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    context.user_data["proof_task_id"] = task_id
+
+    await query.message.reply_text(
+        "📎 <b>Step 1 of 2 — Reddit Submission Link</b>\n\n"
+        "Please send the <b>direct link</b> to your Reddit comment or post.\n"
+        "Example: <code>https://www.reddit.com/r/.../comments/...</code>\n\n"
+        "Send /cancel to abort.",
+        parse_mode=ParseMode.HTML
+    )
+    return ASK_PROOF_URL
+
+
+async def received_proof_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Step 1: validate Reddit URL, check for duplicates, ask for screenshot."""
+    url = update.message.text.strip()
+
+    if "reddit.com" not in url:
+        await update.message.reply_text(
+            "❌ That doesn't look like a Reddit link.\n"
+            "Please send a URL starting with <code>https://www.reddit.com/</code>",
+            parse_mode=ParseMode.HTML
+        )
+        return ASK_PROOF_URL
+
+    # Duplicate proof guard
+    if await db.check_duplicate_proof(url):
+        await update.message.reply_text(
+            "❌ <b>This link has already been submitted by someone.</b>\n"
+            "Please submit a unique Reddit link.",
+            parse_mode=ParseMode.HTML
+        )
+        return ASK_PROOF_URL
+
+    context.user_data["proof_url"] = url
+
+    await update.message.reply_text(
+        "📸 <b>Step 2 of 2 — Screenshot Proof</b>\n\n"
+        "Send a <b>screenshot</b> of the completed task.\n"
+        "You can send an image directly in this chat.\n\n"
+        "Send /cancel to abort.",
+        parse_mode=ParseMode.HTML
+    )
+    return ASK_PROOF_SCREENSHOT
+
+
+async def received_proof_screenshot(update: Update,
+                                     context: ContextTypes.DEFAULT_TYPE):
+    """
+    Step 2: receive screenshot (photo or URL), complete the claim,
+    notify admin privately, delete/collapse the DM task card,
+    update the public channel message.
+    """
+    # Accept photo or a screenshot URL
+    if update.message.photo:
+        screenshot = update.message.photo[-1].file_id
+        is_photo   = True
+    elif update.message.text and len(update.message.text.strip()) > 4:
+        screenshot = update.message.text.strip()
+        is_photo   = False
+    else:
+        await update.message.reply_text(
+            "Please send a screenshot image or a URL."
+        )
+        return ASK_PROOF_SCREENSHOT
+
+    user       = update.effective_user
+    task_id    = context.user_data.get("proof_task_id")
+    proof_url  = context.user_data.get("proof_url")
+
+    task     = await db.get_task(task_id)
+    user_row = await db.get_user(user.id)
+    claim    = await db.get_claim_for_task(task_id)
+
+    if not task or not claim:
+        await update.message.reply_text(
+            "❌ Something went wrong — task not found. Contact admin."
+        )
+        context.user_data.clear()
+        return ConversationHandler.END
+
+    # ── Complete the claim in DB ──────────────────────────────────────────
+    await db.complete_claim(task_id, user.id, proof_url)
+    await db.set_task_status(task_id, "completed")
+
+    payout = task.get("task_payout") or 10
+    await db.add_wallet_balance(user.id, payout)
+
+    # Referral bonus to whoever referred this worker
+    if user_row and user_row.get("referred_by"):
+        ref_bonus = (
+            db.REFERRAL_POST if task["type"] == "post" else db.REFERRAL_COMMENT
+        )
+        await db.add_wallet_balance(
+            user_row["referred_by"], ref_bonus, is_referral=True
+        )
+
+    # ── Confirm to the worker ─────────────────────────────────────────────
+    await update.message.reply_text(
+        f"🎉 <b>Proof submitted for Task #{task_id}!</b>\n\n"
+        f"💰 <b>₹{payout:.0f} has been added to your wallet.</b>\n\n"
+        "Admin will verify your submission and process payment.",
+        parse_mode=ParseMode.HTML
+    )
+
+    # ── Delete / collapse the original DM task card ───────────────────────
+    dm_msg_id = claim.get("dm_message_id")
+    if dm_msg_id:
+        try:
+            await context.bot.delete_message(
+                chat_id=user.id, message_id=dm_msg_id
+            )
+        except Exception:
+            # If delete fails (e.g. too old), collapse it to a plain summary
+            try:
+                await context.bot.edit_message_text(
+                    chat_id    = user.id,
+                    message_id = dm_msg_id,
+                    text       = f"✅ <b>Task #{task_id} — Proof submitted.</b>",
+                    parse_mode = ParseMode.HTML
+                )
+            except Exception:
+                pass
+
+    # ── Update the public channel message (no worker identity) ───────────
+    if task.get("message_id") and task.get("chat_id"):
+        try:
+            await context.bot.edit_message_text(
+                chat_id    = task["chat_id"],
+                message_id = task["message_id"],
+                text       = messages.task_message(
+                                 task, status="completed",
+                                 submission_url=proof_url
+                             ),
+                parse_mode = ParseMode.HTML
+            )
+        except Exception:
+            pass
+
+    # ── Notify admin with full proof (private, never public) ─────────────
+    claim_id = claim["id"]
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("💚 Mark Paid",    callback_data=f"markpaid_{claim_id}"),
+        InlineKeyboardButton("🟡 Mark Pending", callback_data=f"markpending_{claim_id}"),
+    ]])
+    await context.bot.send_message(
+        chat_id      = ADMIN_ID,
+        text         = (
+            f"✅ <b>Task #{task_id} proof submitted</b>\n\n"
+            f"👤 @{user.username or user.first_name} "
+            f"(ID: <code>{user.id}</code>)\n"
+            f"🔗 Reddit acct: {(user_row or {}).get('reddit_profile', 'N/A')}\n"
+            f"📋 Type: {task['type'].upper()}\n"
+            f"💰 Payout: ₹{payout:.0f}\n"
+            f"🔗 Submission: {proof_url}"
+        ),
+        parse_mode   = ParseMode.HTML,
+        reply_markup = keyboard
+    )
+
+    # Send screenshot privately to admin only
+    if is_photo:
+        try:
+            await context.bot.send_photo(
+                chat_id = ADMIN_ID,
+                photo   = screenshot,
+                caption = f"📸 Screenshot proof — Task #{task_id} | User {user.id}"
+            )
+        except Exception:
+            pass
+    else:
+        await context.bot.send_message(
+            chat_id    = ADMIN_ID,
+            text       = f"📸 Proof URL: {screenshot}",
+            parse_mode = ParseMode.HTML
+        )
+
+    context.user_data.clear()
+    return ConversationHandler.END
+
+
+async def taskdone_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Cancels the proof submission conversation."""
+    task_id = context.user_data.get("proof_task_id")
+    context.user_data.clear()
+
+    # Re-attach the Task Done button to the original DM card if possible
+    msg = await update.message.reply_text(
+        "❌ Proof submission cancelled.\n"
+        "You can still submit later — find the task card above and tap "
+        "<b>✅ Task Done</b> again.",
+        parse_mode=ParseMode.HTML
+    )
+
+    # If we know which task it was, remind them which one
+    if task_id:
+        claim = await db.get_claim_for_task(task_id)
+        if claim and claim.get("dm_message_id"):
+            try:
+                dm_keyboard = InlineKeyboardMarkup([[
+                    InlineKeyboardButton("✅ Task Done",
+                                         callback_data=f"taskdone_{task_id}")
+                ]])
+                await context.bot.edit_message_reply_markup(
+                    chat_id      = update.effective_user.id,
+                    message_id   = claim["dm_message_id"],
+                    reply_markup = dm_keyboard
+                )
+            except Exception:
+                pass
+    return ConversationHandler.END
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# /submit  (kept as a backup command for manual submission)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 async def cmd_submit(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -721,6 +973,24 @@ async def cmd_submit(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def register(app):
     """Attach all user handlers to the Application."""
+
+    # Task Done conversation — entry point is a callback button, not a command.
+    # Must be registered FIRST so its message states are matched before fallback handlers.
+    app.add_handler(ConversationHandler(
+        entry_points = [
+            CallbackQueryHandler(callback_taskdone, pattern=r"^taskdone_\d+$")
+        ],
+        states = {
+            ASK_PROOF_URL: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, received_proof_url)
+            ],
+            ASK_PROOF_SCREENSHOT: [
+                MessageHandler(filters.PHOTO, received_proof_screenshot),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, received_proof_screenshot),
+            ],
+        },
+        fallbacks = [CommandHandler("cancel", taskdone_cancel)],
+    ))
 
     # /verify conversation
     app.add_handler(ConversationHandler(
