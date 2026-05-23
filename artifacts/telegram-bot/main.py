@@ -1,18 +1,15 @@
 """
-Reddit Task Management Bot — entry point.
+Reddit Task Management Bot — entry point (v3).
 
-Features added in v2:
-  - Edit-timer system: workers post a random comment first, then
-    receive the real content only after the configured hours have elapsed.
-  - Draft queue + batch send: admin builds up tasks as drafts and
-    posts them all to the channel at once via /sendall or the Send All button.
+Periodic background jobs:
+  - check_edit_reminders  (every 60 s) — DM workers when edit timer fires
+  - check_expired_claims  (every 60 s) — reopen tasks whose proof deadline passed
 
 Run with:  python main.py
 """
 
 import logging
-import asyncio
-from telegram import BotCommand
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application
 
 from src.config import BOT_TOKEN, ADMIN_ID
@@ -20,7 +17,7 @@ from src import database as db
 from src import handlers_user, handlers_admin
 from src import messages
 
-# ── Logging setup ─────────────────────────────────────────────────────────────
+# ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(
     format="%(asctime)s | %(levelname)-8s | %(name)s — %(message)s",
     level=logging.INFO,
@@ -29,12 +26,12 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
-# ── Periodic job: fire edit reminders ────────────────────────────────────────
+# ── Periodic job: send edit reminders ────────────────────────────────────────
 async def check_edit_reminders(context) -> None:
     """
-    Runs every 60 seconds.
-    Finds any claims whose edit timer has elapsed but whose edit reminder
-    has not been sent yet, then DMs the worker the real content to edit to.
+    Runs every 60 s.
+    Finds claims whose edit timer elapsed but reminder not yet sent,
+    then DMs the worker the real content to edit to.
     """
     due_claims = await db.get_due_edit_claims()
     for claim in due_claims:
@@ -44,13 +41,13 @@ async def check_edit_reminders(context) -> None:
                 text       = messages.edit_reminder(
                                  task_id      = claim["task_id"],
                                  real_content = claim["real_content"],
-                                 reddit_url   = claim["reddit_url"]
+                                 reddit_url   = claim["reddit_url"],
                              ),
                 parse_mode = "HTML"
             )
             await db.mark_edit_notified(claim["id"])
             logger.info(
-                "Edit reminder sent for task #%s to user %s",
+                "Edit reminder sent: task #%s → user %s",
                 claim["task_id"], claim["telegram_id"]
             )
         except Exception as e:
@@ -60,35 +57,100 @@ async def check_edit_reminders(context) -> None:
             )
 
 
-# ── Post-init: DB + commands + job queue ─────────────────────────────────────
+# ── Periodic job: auto-reopen expired claims ──────────────────────────────────
+async def check_expired_claims(context) -> None:
+    """
+    Runs every 60 s.
+    If a worker claimed a task but didn't submit proof within the deadline,
+    the task is automatically reopened for others to claim.
+    """
+    expired = await db.get_expired_claims()
+    for claim in expired:
+        task_id  = claim["task_id"]
+        claim_id = claim["id"]
+
+        await db.reopen_expired_task(task_id, claim_id)
+        logger.info("Task #%s expired — reopened.", task_id)
+
+        # Notify the worker whose claim expired
+        try:
+            await context.bot.send_message(
+                chat_id    = claim["telegram_id"],
+                text       = (
+                    f"⏰ <b>Task #{task_id} expired</b>\n\n"
+                    "You did not submit proof within the deadline.\n"
+                    "The task has been reopened for others.\n\n"
+                    "Use /tasks to find new available tasks."
+                ),
+                parse_mode = "HTML"
+            )
+        except Exception:
+            pass
+
+        # Restore the channel message to "open" with Claim button
+        task = await db.get_task(task_id)
+        if task and task.get("message_id") and task.get("chat_id"):
+            try:
+                keyboard = InlineKeyboardMarkup([[
+                    InlineKeyboardButton(
+                        "🙋 Claim Task",
+                        callback_data=f"claim_{task_id}"
+                    )
+                ]])
+                await context.bot.edit_message_text(
+                    chat_id      = task["chat_id"],
+                    message_id   = task["message_id"],
+                    text         = messages.task_message(task, status="open"),
+                    parse_mode   = "HTML",
+                    reply_markup = keyboard
+                )
+            except Exception:
+                pass
+
+        # Notify admin
+        try:
+            await context.bot.send_message(
+                chat_id    = ADMIN_ID,
+                text       = (
+                    f"⏰ <b>Task #{task_id} expired & reopened</b>\n"
+                    f"Worker ID <code>{claim['telegram_id']}</code> missed the deadline."
+                ),
+                parse_mode = "HTML"
+            )
+        except Exception:
+            pass
+
+
+# ── Post-init ─────────────────────────────────────────────────────────────────
 async def post_init(app: Application) -> None:
-    """Called once after the bot successfully connects to Telegram."""
+    """Runs once after the bot connects — sets up DB, commands, and jobs."""
     await db.init_db()
     logger.info("Database initialised.")
 
-    # Register the command menu users see in Telegram
+    # Command menu (shown in Telegram client)
     await app.bot.set_my_commands([
-        BotCommand("start",    "Welcome & instructions"),
-        BotCommand("verify",   "Submit verification (Reddit + CQS)"),
-        BotCommand("mystatus", "Check your approval status"),
-        BotCommand("tasks",    "View open tasks (approved workers only)"),
-        BotCommand("submit",   "Submit completed task link"),
-        BotCommand("cancel",   "Cancel current conversation"),
+        BotCommand("start",       "Welcome & instructions"),
+        BotCommand("verify",      "Submit verification (Reddit + CQS)"),
+        BotCommand("mystatus",    "Check your approval status"),
+        BotCommand("tasks",       "View open tasks (approved workers only)"),
+        BotCommand("submit",      "Submit completed task link"),
+        BotCommand("user_stats",  "Your earnings, strikes & profile"),
+        BotCommand("balance",     "Check wallet balance"),
+        BotCommand("withdraw",    "Request a payout"),
+        BotCommand("leaderboard", "Top referrers"),
+        BotCommand("cancel",      "Cancel current conversation"),
     ])
     logger.info("Bot commands registered.")
 
-    # Schedule the edit-reminder checker to run every 60 seconds
-    app.job_queue.run_repeating(
-        check_edit_reminders,
-        interval = 60,   # seconds
-        first    = 10,   # start 10 s after boot to let the bot settle
-    )
-    logger.info("Edit-reminder job scheduled (every 60 s).")
+    # Background jobs
+    app.job_queue.run_repeating(check_edit_reminders, interval=60, first=10)
+    app.job_queue.run_repeating(check_expired_claims, interval=60, first=15)
+    logger.info("Background jobs scheduled.")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
-    logger.info("Starting Reddit Task Bot v2…")
+    logger.info("Starting Reddit Task Bot v3…")
 
     app = (
         Application.builder()
@@ -97,7 +159,7 @@ def main():
         .build()
     )
 
-    # Admin handlers must be registered first so their callbacks take priority
+    # Admin handlers first so their callbacks take priority over user handlers
     handlers_admin.register(app)
     handlers_user.register(app)
 

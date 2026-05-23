@@ -1,0 +1,94 @@
+Do not rebuild the bot from scratch. Keep my current Telegram bot code and add these features into the existing project.
+
+Add these features:
+
+1. Worker profile command
+   /user_stats should show:
+
+- total completed tasks
+- pending tasks
+- total earnings
+- referral earnings
+- strike count
+- approved Reddit accounts count
+
+2. Claim cooldown
+
+- 1 approved Reddit account = 1 claim every 30 minutes
+- 2 approved Reddit accounts = allow 2 active claims
+- show remaining cooldown time if user tries early
+
+3. Duplicate proof protection
+
+- same Reddit proof link cannot be submitted twice
+- show error if duplicate link is submitted
+
+4. Admin-only worker logs
+
+- when a task is claimed or proof is submitted, send admin:
+  Telegram username, Telegram ID, Reddit account, task ID, proof link
+- do not show worker identity publicly in channel
+
+5. Payment tracking
+   Add admin buttons:
+
+- Mark Paid
+- Mark Pending
+  Store payment status in database.
+
+6. Wallet system
+
+- completed approved tasks add balance to worker wallet
+- user can check balance with /balance
+- user can request withdrawal with /withdraw
+- withdrawal request goes to admin
+
+7. Strike and blacklist system
+
+- admin can add strike
+- 3 strikes = user auto blacklisted
+- blacklisted users cannot claim tasks
+
+8. Referral tracking
+
+- store who invited whom
+- ₹10 referral earning per completed comment task
+- ₹20 referral earning per completed post task
+- add /leaderboard for top recruiters
+
+9. Task expiry
+
+- if proof is not submitted within given time, task should auto unlock/reopen
+
+10. Admin analytics
+    /admin_stats should show:
+
+- total tasks today
+- completed tasks
+- pending proofs
+- total payouts
+- active workers
+
+11. Restart Bot Feature
+
+- Add /restart command for admin only
+- When admin uses /restart:
+  • bot safely restarts
+  • saves running data before restart
+  • sends “Bot restarting...” message
+  • comes back online automatically
+- Non-admin users cannot use this command
+- Add proper error handling to avoid crashes
+
+12. Persistent Verification System
+
+- Once a user is approved, save their Reddit profile link and CQS data permanently in database
+- If approved user clears bot chat and starts again, they should NOT need to submit Reddit link and CQS again
+- Bot should automatically recognize approved users from database
+
+13. Admin Fast Start Mode
+
+- When admin uses /start, bot should NOT ask for Reddit profile link or CQS verification
+- Admin should directly get admin panel/menu instantly
+
+Make all features work with the existing database. If needed, update database tables safely without deleting old data. Keep code beginner-friendly and add comments.

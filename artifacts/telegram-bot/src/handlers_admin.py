@@ -1,23 +1,33 @@
 """
-Admin-only handlers (only work when the message sender is ADMIN_ID):
+Admin-only handlers (v3):
 
 Commands:
-  /addtask    — wizard to build a task and save it as a draft
-  /drafts     — show all queued draft tasks with Send All button
-  /sendall    — post every draft task to its channel at once
-  /pending    — list users awaiting approval with approve/reject buttons
-  /setaccounts <uid> <1|2> — change approved Reddit account count
-  /log        — show completed task log
-  /broadcast  — message all approved workers
-  /adminhelp  — show admin command list
+  /addtask     — 7-step wizard, saves task as draft
+  /drafts      — show queued drafts with Send All button
+  /sendall     — post all drafts to their channels at once
+  /pending     — list users awaiting approval
+  /admin_stats — analytics dashboard
+  /strike      — add a strike to a worker (3 = auto-blacklist)
+  /unblacklist — remove blacklist from a user
+  /setaccounts — change approved Reddit account count
+  /log         — completed task log
+  /broadcast   — message all approved workers
+  /restart     — safely restart the bot process
+  /adminhelp   — full command list
 
-Callback queries:
-  approve1_<uid>   — approve with 1 Reddit account
-  approve2_<uid>   — approve with 2 Reddit accounts
-  reject_<uid>     — reject user
-  sendall_confirm  — fire all drafts to their channels
-  deletedraft_<id> — remove a single draft before sending
+Callbacks:
+  approve1_<uid>      — approve with 1 account
+  approve2_<uid>      — approve with 2 accounts
+  reject_<uid>        — reject user
+  sendall_confirm     — fire all drafts
+  deletedraft_<id>    — delete a single draft
+  markpaid_<claim_id> — mark payment as paid
+  markpending_<id>    — mark payment as pending
+  wdone_<wid>         — mark withdrawal done
+  wreject_<wid>       — reject withdrawal
 """
+
+import os
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -30,6 +40,7 @@ from . import database as db
 from .config import ADMIN_ID
 from . import messages
 
+
 # ── Guard decorator ───────────────────────────────────────────────────────────
 
 def admin_only(func):
@@ -41,7 +52,7 @@ def admin_only(func):
     return wrapper
 
 
-# ── Conversation states for /addtask ─────────────────────────────────────────
+# ── /addtask conversation states ──────────────────────────────────────────────
 (
     ASK_TYPE,
     ASK_CHANNEL,
@@ -59,7 +70,7 @@ async def cmd_addtask(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "📝 <b>Add Task — Step 1 of 7</b>\n\n"
         "What type of task?\n"
-        "Reply with <code>comment</code> or <code>post</code>",
+        "Reply <code>comment</code> or <code>post</code>",
         parse_mode=ParseMode.HTML
     )
     return ASK_TYPE
@@ -73,12 +84,11 @@ async def addtask_type(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode=ParseMode.HTML
         )
         return ASK_TYPE
-
     context.user_data["task_type"] = text
     await update.message.reply_text(
         "📝 <b>Step 2 of 7</b>\n\n"
-        "Send the <b>channel username or chat ID</b> where the task will be posted.\n"
-        "Example: <code>@myredditchannel</code> or <code>-1001234567890</code>",
+        "Send the <b>channel username or chat ID</b>.\n"
+        "Example: <code>@mychannel</code> or <code>-1001234567890</code>",
         parse_mode=ParseMode.HTML
     )
     return ASK_CHANNEL
@@ -88,8 +98,7 @@ async def addtask_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["channel"] = update.message.text.strip()
     await update.message.reply_text(
         "📝 <b>Step 3 of 7</b>\n\n"
-        "Write the <b>task description</b> (shown publicly in the channel).\n"
-        "Be specific — workers will read this before claiming.",
+        "Write the <b>task description</b> (shown publicly in the channel).",
         parse_mode=ParseMode.HTML
     )
     return ASK_DESC
@@ -99,8 +108,7 @@ async def addtask_desc(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["description"] = update.message.text.strip()
     await update.message.reply_text(
         "📝 <b>Step 4 of 7</b>\n\n"
-        "Send the <b>Reddit target URL</b> for this task.\n"
-        "Example: <code>https://www.reddit.com/r/example/comments/abc/</code>",
+        "Send the <b>Reddit target URL</b>.",
         parse_mode=ParseMode.HTML
     )
     return ASK_URL
@@ -110,9 +118,8 @@ async def addtask_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["reddit_url"] = update.message.text.strip()
     await update.message.reply_text(
         "📝 <b>Step 5 of 7 — Initial Random Comment</b>\n\n"
-        "What <b>random/dummy comment</b> should workers post <i>first</i>?\n\n"
-        "Workers will post this immediately after claiming. "
-        "The real edit content will be hidden until the timer fires.",
+        "What <b>dummy comment</b> should workers post <i>immediately</i> after claiming?\n\n"
+        "The real edit content will stay hidden until the timer fires.",
         parse_mode=ParseMode.HTML
     )
     return ASK_RANDOM_COMMENT
@@ -124,7 +131,7 @@ async def addtask_random_comment(update: Update,
     await update.message.reply_text(
         "📝 <b>Step 6 of 7 — Real Edit Content</b>\n\n"
         "What is the <b>real content</b> workers should edit their comment to?\n\n"
-        "⚠️ This will be kept hidden from workers until the edit timer fires.",
+        "⚠️ Workers will only receive this after the edit timer fires.",
         parse_mode=ParseMode.HTML
     )
     return ASK_REAL_CONTENT
@@ -136,8 +143,7 @@ async def addtask_real_content(update: Update,
     await update.message.reply_text(
         "📝 <b>Step 7 of 7 — Edit Timer</b>\n\n"
         "After how many <b>hours</b> should workers edit their comment?\n"
-        "Reply with a number, e.g. <code>8</code> or <code>10</code>\n\n"
-        "Workers will receive the real content only when this timer expires.",
+        "Reply with a number, e.g. <code>8</code> or <code>10</code>",
         parse_mode=ParseMode.HTML
     )
     return ASK_EDIT_HOURS
@@ -151,25 +157,27 @@ async def addtask_edit_hours(update: Update,
             raise ValueError
     except ValueError:
         await update.message.reply_text(
-            "❌ Please send a positive number of hours, e.g. <code>8</code>",
+            "❌ Please send a positive number, e.g. <code>8</code>",
             parse_mode=ParseMode.HTML
         )
         return ASK_EDIT_HOURS
 
     task_id = await db.create_task(
-        task_type      = context.user_data["task_type"],
-        description    = context.user_data["description"],
-        reddit_url     = context.user_data["reddit_url"],
-        target_channel = context.user_data["channel"],
-        random_comment = context.user_data["random_comment"],
-        real_content   = context.user_data["real_content"],
+        task_type        = context.user_data["task_type"],
+        description      = context.user_data["description"],
+        reddit_url       = context.user_data["reddit_url"],
+        target_channel   = context.user_data["channel"],
+        random_comment   = context.user_data["random_comment"],
+        real_content     = context.user_data["real_content"],
         edit_after_hours = hours,
     )
     context.user_data.clear()
 
+    payout = db.PAYOUT_POST if context.user_data.get("task_type") == "post" else db.PAYOUT_COMMENT
+
     await update.message.reply_text(
         f"✅ <b>Draft #{task_id} saved!</b>\n\n"
-        f"Use /drafts to see all queued tasks, then /sendall to post them all at once.",
+        f"Use /drafts to see all queued tasks, then /sendall to post them.",
         parse_mode=ParseMode.HTML
     )
     return ConversationHandler.END
@@ -181,14 +189,13 @@ async def addtask_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 
-# ── /drafts — show queued tasks ───────────────────────────────────────────────
+# ── /drafts ───────────────────────────────────────────────────────────────────
 @admin_only
 async def cmd_drafts(update: Update, context: ContextTypes.DEFAULT_TYPE):
     drafts = await db.get_draft_tasks()
     if not drafts:
         await update.message.reply_text(
-            "📭 No draft tasks queued.\n"
-            "Use /addtask to create one."
+            "📭 No draft tasks queued. Use /addtask to create one."
         )
         return
 
@@ -196,13 +203,10 @@ async def cmd_drafts(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for t in drafts:
         lines.append(messages.draft_summary(t))
 
-    # Show each draft with a delete button, plus a "Send All" button at the end
     await update.message.reply_text(
-        "\n\n".join(lines),
-        parse_mode=ParseMode.HTML
+        "\n\n".join(lines), parse_mode=ParseMode.HTML
     )
 
-    # Per-draft delete buttons
     for t in drafts:
         keyboard = InlineKeyboardMarkup([[
             InlineKeyboardButton(
@@ -215,7 +219,6 @@ async def cmd_drafts(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=keyboard
         )
 
-    # The big Send All button
     keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton(
             f"🚀 Send All {len(drafts)} Task(s) to Channel(s)",
@@ -223,15 +226,13 @@ async def cmd_drafts(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     ]])
     await update.message.reply_text(
-        "Ready to publish all drafts?",
-        reply_markup=keyboard
+        "Ready to publish all drafts?", reply_markup=keyboard
     )
 
 
-# ── /sendall — post all drafts at once ───────────────────────────────────────
+# ── /sendall ──────────────────────────────────────────────────────────────────
 @admin_only
 async def cmd_sendall(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Shortcut command — same as clicking the Send All button."""
     await _do_sendall(update.message.reply_text, context.bot)
 
 
@@ -246,24 +247,23 @@ async def callback_sendall(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def _do_sendall(reply_fn, bot):
-    """Core logic: fetch all drafts and post each to its channel."""
-    drafts = await db.get_draft_tasks()
+    drafts   = await db.get_draft_tasks()
     if not drafts:
         await reply_fn("📭 No draft tasks to send.")
         return
 
     sent_ok  = []
     sent_err = []
-
     for task in drafts:
-        channel = task.get("target_channel", "")
+        channel  = task.get("target_channel", "")
+        payout   = task.get("task_payout") or 10
         keyboard = InlineKeyboardMarkup([[
             InlineKeyboardButton("🙋 Claim Task", callback_data=f"claim_{task['id']}")
         ]])
         try:
             msg = await bot.send_message(
                 chat_id      = channel,
-                text         = messages.task_message(task, status="open"),
+                text         = messages.task_message(task, status="open", payout=payout),
                 parse_mode   = ParseMode.HTML,
                 reply_markup = keyboard
             )
@@ -272,15 +272,14 @@ async def _do_sendall(reply_fn, bot):
         except Exception as e:
             sent_err.append((task["id"], str(e)))
 
-    result_lines = []
+    result = []
     if sent_ok:
-        ids = ", ".join(f"#{i}" for i in sent_ok)
-        result_lines.append(f"✅ Posted: Task(s) {ids}")
+        result.append("✅ Posted: Task(s) " + ", ".join(f"#{i}" for i in sent_ok))
     for tid, err in sent_err:
-        result_lines.append(f"❌ Task #{tid} failed: {err}")
+        result.append(f"❌ Task #{tid} failed: {err}")
 
     await reply_fn(
-        "<b>Send All complete</b>\n\n" + "\n".join(result_lines),
+        "<b>Send All complete</b>\n\n" + "\n".join(result),
         parse_mode=ParseMode.HTML
     )
 
@@ -293,13 +292,12 @@ async def callback_deletedraft(update: Update,
         await query.answer("Not authorised.", show_alert=True)
         return
     await query.answer()
-
     task_id = int(query.data.split("_")[1])
     await db.delete_draft_task(task_id)
     await query.edit_message_text(f"🗑 Draft #{task_id} deleted.")
 
 
-# ── Approval callbacks ────────────────────────────────────────────────────────
+# ── Approval / rejection callbacks ────────────────────────────────────────────
 async def callback_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if update.effective_user.id != ADMIN_ID:
@@ -307,12 +305,11 @@ async def callback_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await query.answer()
 
-    parts    = query.data.split("_")           # approve1_uid or approve2_uid
+    parts    = query.data.split("_")
     accounts = int(parts[0].replace("approve", ""))
     uid      = int(parts[1])
 
     await db.set_user_status(uid, "approved", reddit_accounts=accounts)
-
     try:
         await context.bot.send_message(
             chat_id    = uid,
@@ -327,7 +324,7 @@ async def callback_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
     await query.edit_message_text(
-        f"✅ User <code>{uid}</code> approved with {accounts} Reddit account(s).",
+        f"✅ User <code>{uid}</code> approved with {accounts} account(s).",
         parse_mode=ParseMode.HTML
     )
 
@@ -341,13 +338,12 @@ async def callback_reject(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     uid = int(query.data.split("_")[1])
     await db.set_user_status(uid, "rejected")
-
     try:
         await context.bot.send_message(
             chat_id    = uid,
             text       = (
                 "❌ <b>Your verification was not approved.</b>\n\n"
-                "If you believe this is a mistake, please contact the admin."
+                "Contact the admin if you believe this is a mistake."
             ),
             parse_mode = ParseMode.HTML
         )
@@ -355,8 +351,105 @@ async def callback_reject(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
     await query.edit_message_text(
-        f"❌ User <code>{uid}</code> rejected.",
-        parse_mode=ParseMode.HTML
+        f"❌ User <code>{uid}</code> rejected.", parse_mode=ParseMode.HTML
+    )
+
+
+# ── Payment callbacks ─────────────────────────────────────────────────────────
+async def callback_markpaid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != ADMIN_ID:
+        await query.answer("Not authorised.", show_alert=True)
+        return
+    await query.answer()
+    claim_id = int(query.data.split("_")[1])
+    await db.mark_claim_paid(claim_id)
+    await query.edit_message_reply_markup(reply_markup=None)
+    await query.message.reply_text(
+        f"💚 Claim #{claim_id} marked as <b>Paid</b>.", parse_mode=ParseMode.HTML
+    )
+
+
+async def callback_markpending(update: Update,
+                                context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != ADMIN_ID:
+        await query.answer("Not authorised.", show_alert=True)
+        return
+    await query.answer()
+    claim_id = int(query.data.split("_")[1])
+    await db.mark_claim_pending(claim_id)
+    await query.edit_message_reply_markup(reply_markup=None)
+    await query.message.reply_text(
+        f"🟡 Claim #{claim_id} marked as <b>Pending</b>.", parse_mode=ParseMode.HTML
+    )
+
+
+# ── Withdrawal callbacks ───────────────────────────────────────────────────────
+async def callback_wdone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != ADMIN_ID:
+        await query.answer("Not authorised.", show_alert=True)
+        return
+    await query.answer()
+
+    wid  = int(query.data.split("_")[1])
+    # Fetch withdrawal to know how much to deduct
+    async with __import__("aiosqlite").connect(db.DB_PATH) as conn:
+        conn.row_factory = __import__("aiosqlite").Row
+        async with conn.execute(
+            "SELECT * FROM withdrawals WHERE id = ?", (wid,)
+        ) as cur:
+            w = dict(await cur.fetchone() or {})
+
+    if w:
+        await db.deduct_wallet_balance(w["telegram_id"], w["amount"])
+        await db.set_withdrawal_status(wid, "done")
+        try:
+            await context.bot.send_message(
+                chat_id    = w["telegram_id"],
+                text       = (
+                    f"💸 <b>Withdrawal #{wid} processed!</b>\n"
+                    f"₹{w['amount']:.2f} has been sent to you."
+                ),
+                parse_mode = ParseMode.HTML
+            )
+        except Exception:
+            pass
+
+    await query.edit_message_text(
+        f"✅ Withdrawal #{wid} marked as done.", parse_mode=ParseMode.HTML
+    )
+
+
+async def callback_wreject(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != ADMIN_ID:
+        await query.answer("Not authorised.", show_alert=True)
+        return
+    await query.answer()
+
+    wid = int(query.data.split("_")[1])
+    async with __import__("aiosqlite").connect(db.DB_PATH) as conn:
+        conn.row_factory = __import__("aiosqlite").Row
+        async with conn.execute(
+            "SELECT * FROM withdrawals WHERE id = ?", (wid,)
+        ) as cur:
+            w = dict(await cur.fetchone() or {})
+
+    await db.set_withdrawal_status(wid, "rejected")
+    if w:
+        try:
+            await context.bot.send_message(
+                chat_id    = w["telegram_id"],
+                text       = f"❌ Withdrawal #{wid} was rejected by admin.",
+                parse_mode = ParseMode.HTML
+            )
+        except Exception:
+            pass
+
+    await query.edit_message_text(
+        f"❌ Withdrawal #{wid} rejected.", parse_mode=ParseMode.HTML
     )
 
 
@@ -376,20 +469,19 @@ async def cmd_pending(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ],
             [InlineKeyboardButton("❌ Reject", callback_data=f"reject_{u['telegram_id']}")]
         ])
-        cqs         = u["cqs_proof"]
+        cqs         = u.get("cqs_proof") or ""
         cqs_display = cqs if not cqs.startswith("AgA") else "(photo sent separately)"
         await update.message.reply_text(
             f"👤 @{u['username']} (ID: <code>{u['telegram_id']}</code>)\n"
-            f"🔗 Reddit: {u['reddit_profile']}\n"
+            f"🔗 Reddit: {u.get('reddit_profile', 'N/A')}\n"
             f"🧾 CQS: {cqs_display}\n"
             f"📅 Applied: {u['created_at']}",
             parse_mode   = ParseMode.HTML,
             reply_markup = keyboard
         )
-        # Forward photo if cqs_proof looks like a file_id
         if cqs.startswith("AgA") or (len(cqs) > 40 and " " not in cqs and "/" not in cqs):
             try:
-                await update.message.bot.send_photo(
+                await context.bot.send_photo(
                     chat_id = ADMIN_ID,
                     photo   = cqs,
                     caption = f"CQS screenshot for user {u['telegram_id']}"
@@ -398,10 +490,105 @@ async def cmd_pending(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
 
 
+# ── /admin_stats ──────────────────────────────────────────────────────────────
+@admin_only
+async def cmd_admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    s = await db.get_admin_stats()
+    await update.message.reply_text(
+        f"📊 <b>Admin Dashboard</b>\n"
+        f"{'─' * 28}\n"
+        f"📋 Tasks posted today:    <b>{s['tasks_today']}</b>\n"
+        f"✅ Completed today:       <b>{s['completed_today']}</b>\n"
+        f"⏳ Pending proofs:        <b>{s['pending_proofs']}</b>\n"
+        f"💰 Total paid out (₹):   <b>₹{s['total_payouts']:.2f}</b>\n"
+        f"👥 Active workers today:  <b>{s['active_workers_today']}</b>\n"
+        f"🏅 Total approved workers:<b>{s['total_approved']}</b>\n"
+        f"💸 Pending withdrawals:   <b>{s['pending_withdrawals']}</b>",
+        parse_mode=ParseMode.HTML
+    )
+
+
+# ── /strike ───────────────────────────────────────────────────────────────────
+@admin_only
+async def cmd_strike(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /strike <telegram_id> [reason]"""
+    args = context.args
+    if not args:
+        await update.message.reply_text(
+            "Usage: <code>/strike &lt;telegram_id&gt; [reason]</code>",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    try:
+        uid = int(args[0])
+    except ValueError:
+        await update.message.reply_text("❌ Telegram ID must be a number.")
+        return
+
+    reason       = " ".join(args[1:]) if len(args) > 1 else "No reason given"
+    new_strikes  = await db.add_strike(uid)
+    blacklisted  = new_strikes >= 3
+
+    await update.message.reply_text(
+        f"⚠️ Strike added to user <code>{uid}</code>\n"
+        f"Total strikes: <b>{new_strikes}/3</b>"
+        f"{chr(10) + '🚫 User has been BLACKLISTED.' if blacklisted else ''}",
+        parse_mode=ParseMode.HTML
+    )
+
+    # Notify the worker
+    try:
+        msg = (
+            f"⚠️ <b>You received a strike.</b>\n"
+            f"Reason: {reason}\n"
+            f"Strikes: {new_strikes}/3\n\n"
+        )
+        if blacklisted:
+            msg += "🚫 <b>Your account has been blacklisted.</b> Contact admin for appeal."
+        else:
+            msg += f"{3 - new_strikes} more strike(s) will result in blacklisting."
+        await context.bot.send_message(
+            chat_id=uid, text=msg, parse_mode=ParseMode.HTML
+        )
+    except Exception:
+        pass
+
+
+# ── /unblacklist ──────────────────────────────────────────────────────────────
+@admin_only
+async def cmd_unblacklist(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /unblacklist <telegram_id>"""
+    if not context.args:
+        await update.message.reply_text(
+            "Usage: <code>/unblacklist &lt;telegram_id&gt;</code>",
+            parse_mode=ParseMode.HTML
+        )
+        return
+    try:
+        uid = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("❌ Telegram ID must be a number.")
+        return
+
+    await db.set_blacklist(uid, False)
+    await update.message.reply_text(
+        f"✅ User <code>{uid}</code> has been removed from the blacklist.",
+        parse_mode=ParseMode.HTML
+    )
+    try:
+        await context.bot.send_message(
+            chat_id    = uid,
+            text       = "✅ Your account blacklist has been lifted. You can claim tasks again.",
+            parse_mode = ParseMode.HTML
+        )
+    except Exception:
+        pass
+
+
 # ── /setaccounts ──────────────────────────────────────────────────────────────
 @admin_only
 async def cmd_setaccounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Usage: /setaccounts <telegram_id> <1|2>"""
     args = context.args
     if len(args) != 2:
         await update.message.reply_text(
@@ -431,7 +618,6 @@ async def cmd_log(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not rows:
         await update.message.reply_text("📭 No completed tasks yet.")
         return
-
     lines = ["📋 <b>Completed Task Log (last 20)</b>\n"]
     for r in rows:
         lines.append(
@@ -444,14 +630,12 @@ async def cmd_log(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ── /broadcast ────────────────────────────────────────────────────────────────
 @admin_only
 async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Usage: /broadcast <message text>"""
     if not context.args:
         await update.message.reply_text(
             "Usage: <code>/broadcast Your message here</code>",
             parse_mode=ParseMode.HTML
         )
         return
-
     text     = " ".join(context.args)
     approved = await db.get_approved_users()
     sent     = 0
@@ -465,10 +649,24 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sent += 1
         except Exception:
             pass
+    await update.message.reply_text(f"✅ Broadcast sent to {sent} worker(s).")
 
+
+# ── /restart ──────────────────────────────────────────────────────────────────
+@admin_only
+async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Safely restart the bot.
+    All data is already persisted in SQLite so nothing is lost.
+    The Replit workflow manager will automatically relaunch the process.
+    """
     await update.message.reply_text(
-        f"✅ Broadcast sent to {sent} approved worker(s)."
+        "🔄 <b>Bot is restarting…</b>\n\n"
+        "All data has been saved. The bot will be back online in a few seconds.",
+        parse_mode=ParseMode.HTML
     )
+    # os._exit(0) terminates immediately; the workflow auto-restarts the process
+    os._exit(0)
 
 
 # ── /adminhelp ────────────────────────────────────────────────────────────────
@@ -476,19 +674,28 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🛠 <b>Admin Commands</b>\n\n"
-        "/addtask — create a task (saves as draft)\n"
-        "/drafts — view all queued drafts\n"
-        "/sendall — post all drafts to their channels at once\n"
-        "/pending — review pending verification requests\n"
-        "/setaccounts &lt;uid&gt; &lt;1|2&gt; — set approved Reddit accounts\n"
-        "/log — view completed task log\n"
-        "/broadcast &lt;message&gt; — message all approved workers\n"
-        "/adminhelp — show this help",
+        "<b>Tasks</b>\n"
+        "/addtask — create a task (saved as draft)\n"
+        "/drafts — view queued drafts\n"
+        "/sendall — post all drafts to channels\n\n"
+        "<b>Workers</b>\n"
+        "/pending — review pending verifications\n"
+        "/setaccounts &lt;uid&gt; &lt;1|2&gt; — set approved accounts\n"
+        "/strike &lt;uid&gt; [reason] — add a strike\n"
+        "/unblacklist &lt;uid&gt; — remove blacklist\n\n"
+        "<b>Analytics & Comms</b>\n"
+        "/admin_stats — dashboard\n"
+        "/log — completed task log\n"
+        "/leaderboard — top referrers\n"
+        "/broadcast &lt;message&gt; — message all workers\n\n"
+        "<b>System</b>\n"
+        "/restart — restart the bot\n"
+        "/adminhelp — show this list",
         parse_mode=ParseMode.HTML
     )
 
 
-# ── Register all admin handlers ───────────────────────────────────────────────
+# ── Register ──────────────────────────────────────────────────────────────────
 def register(app):
     """Attach all admin handlers to the Application."""
 
@@ -496,27 +703,35 @@ def register(app):
     app.add_handler(ConversationHandler(
         entry_points = [CommandHandler("addtask", cmd_addtask)],
         states = {
-            ASK_TYPE:          [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_type)],
-            ASK_CHANNEL:       [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_channel)],
-            ASK_DESC:          [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_desc)],
-            ASK_URL:           [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_url)],
-            ASK_RANDOM_COMMENT:[MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_random_comment)],
-            ASK_REAL_CONTENT:  [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_real_content)],
-            ASK_EDIT_HOURS:    [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_edit_hours)],
+            ASK_TYPE:           [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_type)],
+            ASK_CHANNEL:        [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_channel)],
+            ASK_DESC:           [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_desc)],
+            ASK_URL:            [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_url)],
+            ASK_RANDOM_COMMENT: [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_random_comment)],
+            ASK_REAL_CONTENT:   [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_real_content)],
+            ASK_EDIT_HOURS:     [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_edit_hours)],
         },
         fallbacks = [CommandHandler("cancel", addtask_cancel)],
     ))
 
-    app.add_handler(CommandHandler("drafts",      cmd_drafts))
-    app.add_handler(CommandHandler("sendall",     cmd_sendall))
-    app.add_handler(CommandHandler("pending",     cmd_pending))
-    app.add_handler(CommandHandler("setaccounts", cmd_setaccounts))
-    app.add_handler(CommandHandler("log",         cmd_log))
-    app.add_handler(CommandHandler("broadcast",   cmd_broadcast))
-    app.add_handler(CommandHandler("adminhelp",   cmd_adminhelp))
+    app.add_handler(CommandHandler("drafts",       cmd_drafts))
+    app.add_handler(CommandHandler("sendall",      cmd_sendall))
+    app.add_handler(CommandHandler("pending",      cmd_pending))
+    app.add_handler(CommandHandler("admin_stats",  cmd_admin_stats))
+    app.add_handler(CommandHandler("strike",       cmd_strike))
+    app.add_handler(CommandHandler("unblacklist",  cmd_unblacklist))
+    app.add_handler(CommandHandler("setaccounts",  cmd_setaccounts))
+    app.add_handler(CommandHandler("log",          cmd_log))
+    app.add_handler(CommandHandler("broadcast",    cmd_broadcast))
+    app.add_handler(CommandHandler("restart",      cmd_restart))
+    app.add_handler(CommandHandler("adminhelp",    cmd_adminhelp))
 
     # Inline button callbacks
     app.add_handler(CallbackQueryHandler(callback_approve,    pattern=r"^approve[12]_\d+$"))
     app.add_handler(CallbackQueryHandler(callback_reject,     pattern=r"^reject_\d+$"))
     app.add_handler(CallbackQueryHandler(callback_sendall,    pattern=r"^sendall_confirm$"))
     app.add_handler(CallbackQueryHandler(callback_deletedraft,pattern=r"^deletedraft_\d+$"))
+    app.add_handler(CallbackQueryHandler(callback_markpaid,   pattern=r"^markpaid_\d+$"))
+    app.add_handler(CallbackQueryHandler(callback_markpending,pattern=r"^markpending_\d+$"))
+    app.add_handler(CallbackQueryHandler(callback_wdone,      pattern=r"^wdone_\d+$"))
+    app.add_handler(CallbackQueryHandler(callback_wreject,    pattern=r"^wreject_\d+$"))
