@@ -725,6 +725,107 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ Broadcast sent to {sent} worker(s).")
 
 
+# ── /openclaims & /closeclaims ────────────────────────────────────────────────
+
+@admin_only
+async def cmd_openclaims(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Usage: /openclaims <task_id>
+    Opens a posted task for claiming. Workers can now click Claim Task.
+    Updates the channel message button to show it's open.
+    """
+    if not context.args:
+        await update.message.reply_text(
+            "Usage: <code>/openclaims &lt;task_id&gt;</code>",
+            parse_mode=ParseMode.HTML
+        )
+        return
+    try:
+        task_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("❌ Task ID must be a number.")
+        return
+
+    task = await db.get_task(task_id)
+    if not task:
+        await update.message.reply_text(f"❌ Task #{task_id} not found.")
+        return
+    if task["status"] not in ("open", "draft"):
+        await update.message.reply_text(
+            f"❌ Task #{task_id} is already {task['status']} — can't change claiming."
+        )
+        return
+
+    await db.set_task_claiming(task_id, True)
+
+    # Update channel message button to "Claim Task"
+    if task.get("message_id") and task.get("chat_id"):
+        try:
+            keyboard = InlineKeyboardMarkup([[
+                InlineKeyboardButton("🙋 Claim Task", callback_data=f"claim_{task_id}")
+            ]])
+            await context.bot.edit_message_reply_markup(
+                chat_id      = task["chat_id"],
+                message_id   = task["message_id"],
+                reply_markup = keyboard
+            )
+        except Exception:
+            pass
+
+    await update.message.reply_text(
+        f"✅ <b>Task #{task_id} claiming is now OPEN.</b>\n"
+        "Workers can now click Claim Task.",
+        parse_mode=ParseMode.HTML
+    )
+
+
+@admin_only
+async def cmd_closeclaims(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Usage: /closeclaims <task_id>
+    Locks a task — workers see a popup telling them to wait.
+    Updates the channel message button to show it's locked.
+    """
+    if not context.args:
+        await update.message.reply_text(
+            "Usage: <code>/closeclaims &lt;task_id&gt;</code>",
+            parse_mode=ParseMode.HTML
+        )
+        return
+    try:
+        task_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("❌ Task ID must be a number.")
+        return
+
+    task = await db.get_task(task_id)
+    if not task:
+        await update.message.reply_text(f"❌ Task #{task_id} not found.")
+        return
+
+    await db.set_task_claiming(task_id, False)
+
+    # Update channel message button to show locked state
+    if task.get("message_id") and task.get("chat_id"):
+        try:
+            keyboard = InlineKeyboardMarkup([[
+                InlineKeyboardButton("🔒 Claiming Paused", callback_data=f"claim_{task_id}")
+            ]])
+            await context.bot.edit_message_reply_markup(
+                chat_id      = task["chat_id"],
+                message_id   = task["message_id"],
+                reply_markup = keyboard
+            )
+        except Exception:
+            pass
+
+    await update.message.reply_text(
+        f"🔒 <b>Task #{task_id} claiming is now CLOSED.</b>\n"
+        "Workers who tap the button will see a 'please wait' popup.",
+        parse_mode=ParseMode.HTML
+    )
+
+
 # ── /restart ──────────────────────────────────────────────────────────────────
 @admin_only
 async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -761,6 +862,9 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/log — completed task log\n"
         "/leaderboard — top referrers\n"
         "/broadcast &lt;message&gt; — message all workers\n\n"
+        "<b>Task Claiming Control</b>\n"
+        "/openclaims &lt;task_id&gt; — open a task for claiming\n"
+        "/closeclaims &lt;task_id&gt; — lock a task (workers see 'wait' popup)\n\n"
         "<b>System</b>\n"
         "/restart — restart the bot\n"
         "/adminhelp — show this list",
@@ -800,6 +904,8 @@ def register(app):
     app.add_handler(CommandHandler("restart",         cmd_restart))
     app.add_handler(CommandHandler("adminhelp",       cmd_adminhelp))
     app.add_handler(CommandHandler("rejectwithdraw",  cmd_rejectwithdraw))
+    app.add_handler(CommandHandler("openclaims",      cmd_openclaims))
+    app.add_handler(CommandHandler("closeclaims",     cmd_closeclaims))
 
     # Inline button callbacks
     app.add_handler(CallbackQueryHandler(callback_approve,    pattern=r"^approve[12]_\d+$"))

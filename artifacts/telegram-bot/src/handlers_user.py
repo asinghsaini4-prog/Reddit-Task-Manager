@@ -517,6 +517,15 @@ async def callback_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("This task is no longer available.", show_alert=True)
         return
 
+    # ── Claiming gate check ───────────────────────────────────────────────
+    if not task.get("claiming_open", 1):
+        await query.answer(
+            "🔒 Admin hasn't opened this task for collection yet.\n"
+            "Please wait — claiming will be enabled soon!",
+            show_alert=True
+        )
+        return
+
     # ── Rate-limit ────────────────────────────────────────────────────────
     reddit_accounts = user_row.get("reddit_accounts", 1)
     recent          = await db.recent_claims_count(user.id, CLAIM_COOLDOWN_MINUTES)

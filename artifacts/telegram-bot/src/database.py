@@ -113,6 +113,7 @@ async def init_db():
             ("claims",      "edit_notified",     "INTEGER DEFAULT 0"),
             ("claims",      "payment_status",    "TEXT DEFAULT 'pending'"),
             ("withdrawals", "upi_id",            "TEXT DEFAULT ''"),
+            ("tasks",       "claiming_open",     "INTEGER DEFAULT 1"),
         ]
         for table, col, col_type in migrations:
             try:
@@ -422,6 +423,16 @@ async def set_task_status(task_id: int, status: str):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             "UPDATE tasks SET status = ? WHERE id = ?", (status, task_id)
+        )
+        await db.commit()
+
+
+async def set_task_claiming(task_id: int, open_flag: bool):
+    """Enable (True) or disable (False) claiming for a specific task."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE tasks SET claiming_open = ? WHERE id = ?",
+            (1 if open_flag else 0, task_id)
         )
         await db.commit()
 
