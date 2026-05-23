@@ -730,16 +730,21 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @admin_only
 async def cmd_openclaims(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
-    Usage: /openclaims <task_id>
-    Opens a posted task for claiming. Workers can now click Claim Task.
-    Updates the channel message button to show it's open.
+    Usage: /openclaims <task_id> [@user1 @user2 ...]
+
+    Opens a task for claiming.
+    If one or more @usernames are given, ONLY those users can claim it.
+    If no usernames are given, all approved workers can claim.
     """
     if not context.args:
         await update.message.reply_text(
-            "Usage: <code>/openclaims &lt;task_id&gt;</code>",
+            "Usage:\n"
+            "<code>/openclaims &lt;task_id&gt;</code> — open for everyone\n"
+            "<code>/openclaims &lt;task_id&gt; @user1 @user2</code> — restricted",
             parse_mode=ParseMode.HTML
         )
         return
+
     try:
         task_id = int(context.args[0])
     except ValueError:
@@ -756,7 +761,12 @@ async def cmd_openclaims(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    await db.set_task_claiming(task_id, True)
+    # Parse optional username whitelist from remaining args
+    raw_names   = context.args[1:]                                  # e.g. ["@alice", "bob"]
+    usernames   = [u.lstrip("@").lower() for u in raw_names if u]  # strip @ and lowercase
+    allowed_str = ",".join(usernames) if usernames else None        # None = open to all
+
+    await db.set_task_claiming(task_id, True, allowed_str)
 
     # Update channel message button to "Claim Task"
     if task.get("message_id") and task.get("chat_id"):
@@ -772,11 +782,20 @@ async def cmd_openclaims(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-    await update.message.reply_text(
-        f"✅ <b>Task #{task_id} claiming is now OPEN.</b>\n"
-        "Workers can now click Claim Task.",
-        parse_mode=ParseMode.HTML
-    )
+    if usernames:
+        names_display = " ".join(f"@{u}" for u in usernames)
+        await update.message.reply_text(
+            f"✅ <b>Task #{task_id} is now OPEN — restricted to:</b>\n"
+            f"{names_display}\n\n"
+            "Only these workers can click Claim Task.",
+            parse_mode=ParseMode.HTML
+        )
+    else:
+        await update.message.reply_text(
+            f"✅ <b>Task #{task_id} claiming is now OPEN.</b>\n"
+            "All approved workers can click Claim Task.",
+            parse_mode=ParseMode.HTML
+        )
 
 
 @admin_only

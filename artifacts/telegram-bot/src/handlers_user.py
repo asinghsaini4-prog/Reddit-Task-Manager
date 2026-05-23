@@ -528,6 +528,19 @@ async def callback_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    # ── Username whitelist check ──────────────────────────────────────────
+    allowed_raw = task.get("allowed_usernames")   # "alice,bob" or None
+    if allowed_raw:
+        allowed = [u.strip().lower() for u in allowed_raw.split(",") if u.strip()]
+        worker_username = (user.username or "").lower()
+        if worker_username not in allowed:
+            await query.answer(
+                "🚫 This task is reserved for specific workers.\n"
+                "You are not on the allowed list for this task.",
+                show_alert=True
+            )
+            return
+
     # ── Rate-limit ────────────────────────────────────────────────────────
     reddit_accounts = user_row.get("reddit_accounts", 1)
     recent          = await db.recent_claims_count(user.id, CLAIM_COOLDOWN_MINUTES)
