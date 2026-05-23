@@ -98,20 +98,21 @@ async def init_db():
 
         # ── Safe migrations: add new columns to existing databases ────────────
         migrations = [
-            ("users",  "strike_count",      "INTEGER DEFAULT 0"),
-            ("users",  "is_blacklisted",    "INTEGER DEFAULT 0"),
-            ("users",  "wallet_balance",    "REAL DEFAULT 0"),
-            ("users",  "referral_earnings", "REAL DEFAULT 0"),
-            ("users",  "referred_by",       "INTEGER"),
-            ("tasks",  "target_channel",    "TEXT"),
-            ("tasks",  "random_comment",    "TEXT"),
-            ("tasks",  "real_content",      "TEXT"),
-            ("tasks",  "edit_after_hours",  "REAL DEFAULT 8"),
-            ("tasks",  "task_payout",       "REAL DEFAULT 10"),
-            ("claims", "edit_due_at",       "TIMESTAMP"),
-            ("claims", "proof_deadline_at", "TIMESTAMP"),
-            ("claims", "edit_notified",     "INTEGER DEFAULT 0"),
-            ("claims", "payment_status",    "TEXT DEFAULT 'pending'"),
+            ("users",       "strike_count",      "INTEGER DEFAULT 0"),
+            ("users",       "is_blacklisted",    "INTEGER DEFAULT 0"),
+            ("users",       "wallet_balance",    "REAL DEFAULT 0"),
+            ("users",       "referral_earnings", "REAL DEFAULT 0"),
+            ("users",       "referred_by",       "INTEGER"),
+            ("tasks",       "target_channel",    "TEXT"),
+            ("tasks",       "random_comment",    "TEXT"),
+            ("tasks",       "real_content",      "TEXT"),
+            ("tasks",       "edit_after_hours",  "REAL DEFAULT 8"),
+            ("tasks",       "task_payout",       "REAL DEFAULT 10"),
+            ("claims",      "edit_due_at",       "TIMESTAMP"),
+            ("claims",      "proof_deadline_at", "TIMESTAMP"),
+            ("claims",      "edit_notified",     "INTEGER DEFAULT 0"),
+            ("claims",      "payment_status",    "TEXT DEFAULT 'pending'"),
+            ("withdrawals", "upi_id",            "TEXT DEFAULT ''"),
         ]
         for table, col, col_type in migrations:
             try:
@@ -312,14 +313,32 @@ async def deduct_wallet_balance(telegram_id: int, amount: float):
 
 # ── Withdrawals ───────────────────────────────────────────────────────────────
 
-async def create_withdrawal(telegram_id: int, amount: float) -> int:
-    """Insert a withdrawal request and return its ID."""
+async def create_withdrawal(telegram_id: int, amount: float,
+                            upi_id: str = "") -> int:
+    """Insert a withdrawal request (with UPI ID) and return its ID."""
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("""
-            INSERT INTO withdrawals (telegram_id, amount) VALUES (?, ?)
-        """, (telegram_id, amount))
+            INSERT INTO withdrawals (telegram_id, amount, upi_id) VALUES (?, ?, ?)
+        """, (telegram_id, amount, upi_id))
         await db.commit()
         return cur.lastrowid
+
+
+async def get_user_completed_tasks(telegram_id: int) -> list[dict]:
+    """Return all completed claims for a user with task details."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("""
+            SELECT c.id AS claim_id, c.completed_at, c.payment_status,
+                   c.submission_url,
+                   t.id AS task_id, t.type AS task_type, t.task_payout,
+                   t.description
+            FROM claims c
+            JOIN tasks t ON t.id = c.task_id
+            WHERE c.telegram_id = ? AND c.status = 'completed'
+            ORDER BY c.completed_at DESC
+        """, (telegram_id,)) as cur:
+            return [dict(r) for r in await cur.fetchall()]
 
 
 async def get_pending_withdrawals() -> list[dict]:
@@ -352,9 +371,11 @@ async def set_withdrawal_status(withdrawal_id: int, status: str):
 
 async def create_task(task_type: str, description: str, reddit_url: str,
                       target_channel: str, random_comment: str,
-                      real_content: str, edit_after_hours: float) -> int:
-    """Insert a new draft task. Payout is auto-set from type."""
-    payout = PAYOUT_POST if task_type == "post" else PAYOUT_COMMENT
+                      real_content: str, edit_after_hours: float,
+                      task_payout: float | None = None) -> int:
+    """Insert a new draft task. Payout can be set by admin; falls back to type default."""
+    if task_payout is None:
+        task_payout = PAYOUT_POST if task_type == "post" else PAYOUT_COMMENT
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("""
             INSERT INTO tasks

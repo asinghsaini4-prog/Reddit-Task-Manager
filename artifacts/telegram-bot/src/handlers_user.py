@@ -34,8 +34,8 @@ from .config import ADMIN_ID, CLAIM_COOLDOWN_MINUTES
 from . import messages
 
 # ── Conversation states ───────────────────────────────────────────────────────
-ASK_REDDIT, ASK_CQS = 0, 1          # /verify
-ASK_WITHDRAW_AMOUNT  = 2             # /withdraw
+ASK_REDDIT, ASK_CQS = 0, 1   # /verify
+ASK_UPI_ID          = 2       # /withdraw — step 1: user sends their UPI ID
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -299,11 +299,16 @@ async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# /withdraw — conversation
+# /withdraw — conversation (UPI-based)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 async def cmd_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_row = await db.get_user(update.effective_user.id)
+    """
+    Step 1: Check balance, show completed task history, ask for UPI ID.
+    """
+    user     = update.effective_user
+    user_row = await db.get_user(user.id)
+
     if not user_row or user_row["status"] != "approved":
         await update.message.reply_text(
             messages.not_approved(), parse_mode=ParseMode.HTML
@@ -313,55 +318,83 @@ async def cmd_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
     balance = user_row.get("wallet_balance", 0) or 0
     if balance <= 0:
         await update.message.reply_text(
-            "💰 Your wallet balance is ₹0. Complete tasks to earn!"
+            "💰 Your wallet balance is <b>₹0</b>. Complete tasks to earn!",
+            parse_mode=ParseMode.HTML
         )
         return ConversationHandler.END
 
-    context.user_data["max_withdraw"] = balance
+    # Build completed task list to show worker
+    completed = await db.get_user_completed_tasks(user.id)
+    task_lines = []
+    for t in completed:
+        paid_icon = "💚" if t["payment_status"] == "paid" else "🟡"
+        date_str  = (t["completed_at"] or "")[:10]
+        task_lines.append(
+            f"{paid_icon} Task #{t['task_id']} [{t['task_type'].upper()}] "
+            f"₹{t['task_payout']:.0f} — {date_str}"
+        )
+
+    task_summary = "\n".join(task_lines) if task_lines else "No completed tasks yet."
+
+    context.user_data["withdraw_amount"] = balance
+    context.user_data["withdraw_uid"]    = user.id
+
     await update.message.reply_text(
         f"💸 <b>Withdrawal Request</b>\n\n"
-        f"Your balance: <b>₹{balance:.2f}</b>\n\n"
-        f"How much would you like to withdraw?\n"
-        f"Send a number (e.g. <code>50</code>)",
+        f"💰 <b>Available balance:</b> ₹{balance:.2f}\n\n"
+        f"<b>Your completed tasks:</b>\n"
+        f"{task_summary}\n\n"
+        f"Please send your <b>UPI ID</b> to receive payment.\n"
+        f"Example: <code>yourname@upi</code>",
         parse_mode=ParseMode.HTML
     )
-    return ASK_WITHDRAW_AMOUNT
+    return ASK_UPI_ID
 
 
-async def received_withdraw_amount(update: Update,
-                                   context: ContextTypes.DEFAULT_TYPE):
-    max_bal = context.user_data.get("max_withdraw", 0)
-    try:
-        amount = float(update.message.text.strip())
-        if amount <= 0:
-            raise ValueError
-    except ValueError:
-        await update.message.reply_text(
-            "❌ Please send a valid positive amount."
-        )
-        return ASK_WITHDRAW_AMOUNT
-
-    if amount > max_bal:
-        await update.message.reply_text(
-            f"❌ You only have ₹{max_bal:.2f} available. "
-            f"Please enter a smaller amount."
-        )
-        return ASK_WITHDRAW_AMOUNT
-
+async def received_upi_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Step 2: Receive UPI ID, submit withdrawal request, notify admin."""
+    upi_id  = update.message.text.strip()
     user    = update.effective_user
-    w_id    = await db.create_withdrawal(user.id, amount)
+    amount  = context.user_data.get("withdraw_amount", 0)
+
+    # Basic UPI format check
+    if "@" not in upi_id or len(upi_id) < 5:
+        await update.message.reply_text(
+            "❌ That doesn't look like a valid UPI ID.\n"
+            "Please send something like <code>yourname@upi</code>",
+            parse_mode=ParseMode.HTML
+        )
+        return ASK_UPI_ID
+
+    w_id = await db.create_withdrawal(user.id, amount, upi_id=upi_id)
 
     await update.message.reply_text(
-        f"✅ <b>Withdrawal request #{w_id} submitted</b>\n"
-        f"Amount: <b>₹{amount:.2f}</b>\n\n"
-        "The admin will process it shortly.",
+        f"✅ <b>Withdrawal request #{w_id} submitted!</b>\n\n"
+        f"💰 Amount: <b>₹{amount:.2f}</b>\n"
+        f"🏦 UPI ID: <code>{upi_id}</code>\n\n"
+        "The admin will review and send the payment. "
+        "You'll be notified once it's processed.",
         parse_mode=ParseMode.HTML
     )
 
-    # Notify admin
+    # Build the task list for admin
+    completed  = await db.get_user_completed_tasks(user.id)
+    task_lines = []
+    total_owed = 0.0
+    for t in completed:
+        paid_icon = "💚" if t["payment_status"] == "paid" else "🟡"
+        task_lines.append(
+            f"{paid_icon} Task #{t['task_id']} [{t['task_type'].upper()}] "
+            f"₹{t['task_payout']:.0f}"
+        )
+        if t["payment_status"] != "paid":
+            total_owed += t["task_payout"] or 0
+
+    task_block = "\n".join(task_lines) if task_lines else "—"
+
     keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ Mark Done",     callback_data=f"wdone_{w_id}"),
-        InlineKeyboardButton("❌ Reject",        callback_data=f"wreject_{w_id}"),
+        InlineKeyboardButton("💚 Mark Paid",   callback_data=f"wdone_{w_id}"),
+        InlineKeyboardButton("❌ Decline",     callback_data=f"wreject_{w_id}"),
     ]])
     await context.bot.send_message(
         chat_id      = ADMIN_ID,
@@ -369,7 +402,11 @@ async def received_withdraw_amount(update: Update,
             f"💸 <b>Withdrawal Request #{w_id}</b>\n\n"
             f"👤 @{user.username or user.first_name} "
             f"(ID: <code>{user.id}</code>)\n"
-            f"💰 Amount: <b>₹{amount:.2f}</b>"
+            f"💰 <b>Requesting:</b> ₹{amount:.2f}\n"
+            f"🏦 <b>UPI ID:</b> <code>{upi_id}</code>\n\n"
+            f"<b>Completed task history:</b>\n{task_block}\n\n"
+            f"🟡 = unpaid  💚 = already paid\n"
+            f"Total unpaid this request: ₹{total_owed:.2f}"
         ),
         parse_mode   = ParseMode.HTML,
         reply_markup = keyboard
@@ -693,8 +730,8 @@ def register(app):
     app.add_handler(ConversationHandler(
         entry_points = [CommandHandler("withdraw", cmd_withdraw)],
         states = {
-            ASK_WITHDRAW_AMOUNT: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, received_withdraw_amount)
+            ASK_UPI_ID: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, received_upi_id)
             ],
         },
         fallbacks = [CommandHandler("cancel", withdraw_cancel)],

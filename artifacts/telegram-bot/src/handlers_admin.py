@@ -61,14 +61,15 @@ def admin_only(func):
     ASK_RANDOM_COMMENT,
     ASK_REAL_CONTENT,
     ASK_EDIT_HOURS,
-) = range(7)
+    ASK_PRICE,
+) = range(8)
 
 
 # ── /addtask conversation ─────────────────────────────────────────────────────
 @admin_only
 async def cmd_addtask(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "📝 <b>Add Task — Step 1 of 7</b>\n\n"
+        "📝 <b>Add Task — Step 1 of 8</b>\n\n"
         "What type of task?\n"
         "Reply <code>comment</code> or <code>post</code>",
         parse_mode=ParseMode.HTML
@@ -86,7 +87,7 @@ async def addtask_type(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ASK_TYPE
     context.user_data["task_type"] = text
     await update.message.reply_text(
-        "📝 <b>Step 2 of 7</b>\n\n"
+        "📝 <b>Step 2 of 8</b>\n\n"
         "Send the <b>channel username or chat ID</b>.\n"
         "Example: <code>@mychannel</code> or <code>-1001234567890</code>",
         parse_mode=ParseMode.HTML
@@ -97,7 +98,7 @@ async def addtask_type(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def addtask_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["channel"] = update.message.text.strip()
     await update.message.reply_text(
-        "📝 <b>Step 3 of 7</b>\n\n"
+        "📝 <b>Step 3 of 8</b>\n\n"
         "Write the <b>task description</b> (shown publicly in the channel).",
         parse_mode=ParseMode.HTML
     )
@@ -107,7 +108,7 @@ async def addtask_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def addtask_desc(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["description"] = update.message.text.strip()
     await update.message.reply_text(
-        "📝 <b>Step 4 of 7</b>\n\n"
+        "📝 <b>Step 4 of 8</b>\n\n"
         "Send the <b>Reddit target URL</b>.",
         parse_mode=ParseMode.HTML
     )
@@ -117,7 +118,7 @@ async def addtask_desc(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def addtask_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["reddit_url"] = update.message.text.strip()
     await update.message.reply_text(
-        "📝 <b>Step 5 of 7 — Initial Random Comment</b>\n\n"
+        "📝 <b>Step 5 of 8 — Initial Random Comment</b>\n\n"
         "What <b>dummy comment</b> should workers post <i>immediately</i> after claiming?\n\n"
         "The real edit content will stay hidden until the timer fires.",
         parse_mode=ParseMode.HTML
@@ -129,7 +130,7 @@ async def addtask_random_comment(update: Update,
                                   context: ContextTypes.DEFAULT_TYPE):
     context.user_data["random_comment"] = update.message.text.strip()
     await update.message.reply_text(
-        "📝 <b>Step 6 of 7 — Real Edit Content</b>\n\n"
+        "📝 <b>Step 6 of 8 — Real Edit Content</b>\n\n"
         "What is the <b>real content</b> workers should edit their comment to?\n\n"
         "⚠️ Workers will only receive this after the edit timer fires.",
         parse_mode=ParseMode.HTML
@@ -141,7 +142,7 @@ async def addtask_real_content(update: Update,
                                 context: ContextTypes.DEFAULT_TYPE):
     context.user_data["real_content"] = update.message.text.strip()
     await update.message.reply_text(
-        "📝 <b>Step 7 of 7 — Edit Timer</b>\n\n"
+        "📝 <b>Step 7 of 8 — Edit Timer</b>\n\n"
         "After how many <b>hours</b> should workers edit their comment?\n"
         "Reply with a number, e.g. <code>8</code> or <code>10</code>",
         parse_mode=ParseMode.HTML
@@ -162,6 +163,35 @@ async def addtask_edit_hours(update: Update,
         )
         return ASK_EDIT_HOURS
 
+    context.user_data["edit_after_hours"] = hours
+
+    # Suggest a default price based on task type
+    task_type    = context.user_data.get("task_type", "comment")
+    default_pay  = int(db.PAYOUT_POST if task_type == "post" else db.PAYOUT_COMMENT)
+
+    await update.message.reply_text(
+        f"📝 <b>Step 8 of 8 — Task Payout</b>\n\n"
+        f"How much (₹) should workers earn for completing this task?\n\n"
+        f"Suggested for <b>{task_type}</b>: <code>{default_pay}</code>\n"
+        f"Send a number, e.g. <code>15</code>",
+        parse_mode=ParseMode.HTML
+    )
+    return ASK_PRICE
+
+
+async def addtask_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Step 8 — set the payout and save the draft."""
+    try:
+        price = float(update.message.text.strip())
+        if price <= 0:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text(
+            "❌ Please send a positive number, e.g. <code>10</code>",
+            parse_mode=ParseMode.HTML
+        )
+        return ASK_PRICE
+
     task_id = await db.create_task(
         task_type        = context.user_data["task_type"],
         description      = context.user_data["description"],
@@ -169,14 +199,13 @@ async def addtask_edit_hours(update: Update,
         target_channel   = context.user_data["channel"],
         random_comment   = context.user_data["random_comment"],
         real_content     = context.user_data["real_content"],
-        edit_after_hours = hours,
+        edit_after_hours = context.user_data["edit_after_hours"],
+        task_payout      = price,
     )
     context.user_data.clear()
 
-    payout = db.PAYOUT_POST if context.user_data.get("task_type") == "post" else db.PAYOUT_COMMENT
-
     await update.message.reply_text(
-        f"✅ <b>Draft #{task_id} saved!</b>\n\n"
+        f"✅ <b>Draft #{task_id} saved!</b> (Payout: ₹{price:.0f})\n\n"
         f"Use /drafts to see all queued tasks, then /sendall to post them.",
         parse_mode=ParseMode.HTML
     )
@@ -423,6 +452,10 @@ async def callback_wdone(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def callback_wreject(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    First click: prompt admin to type a decline reason.
+    Admin should then use /rejectwithdraw <wid> <reason>.
+    """
     query = update.callback_query
     if update.effective_user.id != ADMIN_ID:
         await query.answer("Not authorised.", show_alert=True)
@@ -430,26 +463,66 @@ async def callback_wreject(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
 
     wid = int(query.data.split("_")[1])
-    async with __import__("aiosqlite").connect(db.DB_PATH) as conn:
-        conn.row_factory = __import__("aiosqlite").Row
+    await query.edit_message_reply_markup(reply_markup=None)
+    await query.message.reply_text(
+        f"📝 To decline withdrawal <b>#{wid}</b>, send:\n\n"
+        f"<code>/rejectwithdraw {wid} your reason here</code>",
+        parse_mode=ParseMode.HTML
+    )
+
+
+@admin_only
+async def cmd_rejectwithdraw(update: Update,
+                              context: ContextTypes.DEFAULT_TYPE):
+    """
+    Usage: /rejectwithdraw <withdrawal_id> <reason>
+    Marks withdrawal rejected and DMs the worker the reason.
+    """
+    args = context.args
+    if len(args) < 2:
+        await update.message.reply_text(
+            "Usage: <code>/rejectwithdraw &lt;id&gt; &lt;reason&gt;</code>",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    try:
+        wid = int(args[0])
+    except ValueError:
+        await update.message.reply_text("❌ Withdrawal ID must be a number.")
+        return
+
+    reason = " ".join(args[1:])
+
+    import aiosqlite as _aio
+    async with _aio.connect(db.DB_PATH) as conn:
+        conn.row_factory = _aio.Row
         async with conn.execute(
             "SELECT * FROM withdrawals WHERE id = ?", (wid,)
         ) as cur:
             w = dict(await cur.fetchone() or {})
 
-    await db.set_withdrawal_status(wid, "rejected")
-    if w:
-        try:
-            await context.bot.send_message(
-                chat_id    = w["telegram_id"],
-                text       = f"❌ Withdrawal #{wid} was rejected by admin.",
-                parse_mode = ParseMode.HTML
-            )
-        except Exception:
-            pass
+    if not w:
+        await update.message.reply_text(f"❌ Withdrawal #{wid} not found.")
+        return
 
-    await query.edit_message_text(
-        f"❌ Withdrawal #{wid} rejected.", parse_mode=ParseMode.HTML
+    await db.set_withdrawal_status(wid, "rejected")
+    try:
+        await context.bot.send_message(
+            chat_id    = w["telegram_id"],
+            text       = (
+                f"❌ <b>Withdrawal #{wid} declined</b>\n\n"
+                f"<b>Reason:</b> {reason}\n\n"
+                "If you think this is a mistake, contact the admin."
+            ),
+            parse_mode = ParseMode.HTML
+        )
+    except Exception:
+        pass
+
+    await update.message.reply_text(
+        f"❌ Withdrawal #{wid} rejected.\n<b>Reason sent:</b> {reason}",
+        parse_mode=ParseMode.HTML
     )
 
 
@@ -699,7 +772,7 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def register(app):
     """Attach all admin handlers to the Application."""
 
-    # /addtask — 7-step conversation
+    # /addtask — 8-step conversation
     app.add_handler(ConversationHandler(
         entry_points = [CommandHandler("addtask", cmd_addtask)],
         states = {
@@ -710,6 +783,7 @@ def register(app):
             ASK_RANDOM_COMMENT: [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_random_comment)],
             ASK_REAL_CONTENT:   [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_real_content)],
             ASK_EDIT_HOURS:     [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_edit_hours)],
+            ASK_PRICE:          [MessageHandler(filters.TEXT & ~filters.COMMAND, addtask_price)],
         },
         fallbacks = [CommandHandler("cancel", addtask_cancel)],
     ))
@@ -723,8 +797,9 @@ def register(app):
     app.add_handler(CommandHandler("setaccounts",  cmd_setaccounts))
     app.add_handler(CommandHandler("log",          cmd_log))
     app.add_handler(CommandHandler("broadcast",    cmd_broadcast))
-    app.add_handler(CommandHandler("restart",      cmd_restart))
-    app.add_handler(CommandHandler("adminhelp",    cmd_adminhelp))
+    app.add_handler(CommandHandler("restart",         cmd_restart))
+    app.add_handler(CommandHandler("adminhelp",       cmd_adminhelp))
+    app.add_handler(CommandHandler("rejectwithdraw",  cmd_rejectwithdraw))
 
     # Inline button callbacks
     app.add_handler(CallbackQueryHandler(callback_approve,    pattern=r"^approve[12]_\d+$"))
