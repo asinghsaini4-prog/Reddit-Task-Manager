@@ -50,43 +50,10 @@ ASK_PAYMENT_PROOF    = 6       # /buy — step 2: payment screenshot
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
-    Handles three cases:
-      1. Admin → instant admin panel (no verification required)
-      2. Already-approved worker → welcome back, skip verify
-      3. New user (possibly with referral code) → normal onboarding
+    Show a welcome screen with two buttons — Tasker or Admin.
+    Also handles referral deep links silently in the background.
     """
     user = update.effective_user
-
-    # ── Case 1: Admin fast start ───────────────────────────────────────────
-    if user.id == ADMIN_ID:
-        await update.message.reply_text(
-            f"👑 <b>Admin Panel</b>\n\n"
-            "Welcome back! Here are your admin commands:\n\n"
-            "/addtask — create a new task (saved as draft)\n"
-            "/drafts — view queued drafts\n"
-            "/sendall — post all drafts to channels\n"
-            "/pending — review pending verifications\n"
-            "/admin_stats — analytics dashboard\n"
-            "/log — completed task log\n"
-            "/broadcast — message all approved workers\n"
-            "/leaderboard — top referrers\n"
-            "/adminhelp — full admin command list",
-            parse_mode=ParseMode.HTML
-        )
-        return
-
-    # ── Case 2: Already approved — no need to re-verify ───────────────────
-    user_row = await db.get_user(user.id)
-    if user_row and user_row["status"] == "approved":
-        await update.message.reply_text(
-            f"👋 Welcome back, <b>{user.first_name}</b>!\n\n"
-            "You're already an approved worker.\n\n"
-            "/tasks — see open tasks\n"
-            "/user_stats — your profile & earnings\n"
-            "/balance — check your wallet",
-            parse_mode=ParseMode.HTML
-        )
-        return
 
     # ── Handle referral deep link: /start ref_<referrer_id> ───────────────
     if context.args:
@@ -95,26 +62,114 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             try:
                 referrer_id = int(arg.split("_")[1])
                 if referrer_id != user.id:
-                    # Make sure user row exists before setting referred_by
                     await db.ensure_user_exists(user.id, user.username or user.first_name)
                     await db.set_referred_by(user.id, referrer_id)
             except (ValueError, IndexError):
-                pass  # Bad referral code — ignore
+                pass
 
-    # ── Case 3: New / pending / rejected user — show onboarding ───────────
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("👷 Work as a Tasker", callback_data="start_worker")],
+        [InlineKeyboardButton("👑 Admin Panel",      callback_data="start_admin")],
+    ])
     await update.message.reply_text(
         f"👋 Welcome, <b>{user.first_name}</b>!\n\n"
         "This bot manages Reddit tasks for our team.\n\n"
-        "<b>Getting started:</b>\n"
-        "1️⃣ Use /verify to submit your Reddit profile & CQS proof\n"
-        "2️⃣ Wait for admin approval\n"
-        "3️⃣ Once approved, use /tasks to see available work\n\n"
-        "<b>Commands:</b>\n"
-        "/verify — submit verification\n"
-        "/mystatus — check your approval status\n"
-        "/tasks — view open tasks (approved users only)\n"
-        "/submit — submit a completed task link\n"
-        "/user_stats — your earnings & profile",
+        "Choose your role below to get started:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=keyboard
+    )
+
+
+async def callback_start_worker(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """User tapped 'Work as a Tasker'."""
+    query    = update.callback_query
+    user     = update.effective_user
+    await query.answer()
+
+    user_row = await db.get_user(user.id)
+
+    # Already approved
+    if user_row and user_row["status"] == "approved":
+        await query.message.reply_text(
+            f"✅ <b>Welcome back, {user.first_name}!</b>\n\n"
+            "You're an approved tasker. Here's what you can do:\n\n"
+            "📋 /tasks — view open tasks\n"
+            "📊 /user_stats — your earnings & profile\n"
+            "💰 /balance — check your wallet\n"
+            "🏆 /leaderboard — top referrers\n"
+            "📝 /mystatus — check your approval status",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    # Pending
+    if user_row and user_row["status"] == "pending":
+        await query.message.reply_text(
+            f"⏳ <b>Your verification is pending, {user.first_name}.</b>\n\n"
+            "The admin will review your submission shortly.\n\n"
+            "/mystatus — check current status",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    # Rejected
+    if user_row and user_row["status"] == "rejected":
+        await query.message.reply_text(
+            f"❌ <b>Your previous verification was rejected, {user.first_name}.</b>\n\n"
+            "You may re-apply with the correct details:\n\n"
+            "/verify — submit a new verification",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    # New user — onboarding
+    await query.message.reply_text(
+        f"👷 <b>Tasker Onboarding</b>\n\n"
+        "To start earning, complete these steps:\n\n"
+        "1️⃣ /verify — submit your Reddit profile & CQS screenshot\n"
+        "2️⃣ Wait for admin approval (usually fast!)\n"
+        "3️⃣ Use /tasks to claim & complete tasks\n"
+        "4️⃣ /submit — submit your proof to get paid\n\n"
+        "💡 <b>Tip:</b> Refer friends with /user_stats to earn extra!\n\n"
+        "Ready? Tap /verify to begin.",
+        parse_mode=ParseMode.HTML
+    )
+
+
+async def callback_start_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """User tapped 'Admin Panel'."""
+    query = update.callback_query
+    user  = update.effective_user
+    await query.answer()
+
+    if user.id != ADMIN_ID:
+        await query.message.reply_text(
+            "🚫 <b>Access denied.</b>\n\n"
+            "You are not the admin of this bot.\n\n"
+            "If you want to earn, tap /start and choose <b>Work as a Tasker</b>.",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    await query.message.reply_text(
+        "👑 <b>Admin Panel</b>\n\n"
+        "<b>Tasks</b>\n"
+        "/addtask — create a new task\n"
+        "/drafts — view draft queue\n"
+        "/sendall — post all drafts to channels\n\n"
+        "<b>Workers</b>\n"
+        "/pending — review verifications\n"
+        "/setaccounts — set Reddit accounts\n"
+        "/strike — add a strike\n"
+        "/broadcast — message all workers\n\n"
+        "<b>Reports</b>\n"
+        "/admin_stats — analytics dashboard\n"
+        "/log — completed task log\n\n"
+        "<b>License</b>\n"
+        "/myplan — current bot license\n"
+        "/genkey — generate a license key\n"
+        "/clients — all issued keys\n\n"
+        "/adminhelp — full command list",
         parse_mode=ParseMode.HTML
     )
 
@@ -1339,6 +1394,8 @@ def register(app):
     ))
 
     app.add_handler(CommandHandler("start",       cmd_start))
+    app.add_handler(CallbackQueryHandler(callback_start_worker, pattern=r"^start_worker$"))
+    app.add_handler(CallbackQueryHandler(callback_start_admin,  pattern=r"^start_admin$"))
     app.add_handler(CommandHandler("mystatus",    cmd_mystatus))
     app.add_handler(CommandHandler("tasks",       cmd_tasks))
     app.add_handler(CommandHandler("submit",      cmd_submit))
