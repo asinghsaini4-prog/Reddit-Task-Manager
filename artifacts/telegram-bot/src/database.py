@@ -93,6 +93,29 @@ async def init_db():
                 submission_url TEXT,
                 completed_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
+
+            -- ── License keys (developer's issued-key ledger) ──────────────────
+            CREATE TABLE IF NOT EXISTS license_keys (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                key             TEXT UNIQUE NOT NULL,
+                plan            TEXT NOT NULL,
+                client_username TEXT DEFAULT '',
+                client_company  TEXT DEFAULT '',
+                duration_label  TEXT DEFAULT 'monthly',
+                expires_at      TEXT NOT NULL,
+                is_active       INTEGER DEFAULT 1,
+                created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+
+            -- ── Active bot license (singleton, one row per bot instance) ──────
+            CREATE TABLE IF NOT EXISTS bot_license (
+                id              INTEGER PRIMARY KEY CHECK (id = 1),
+                key             TEXT NOT NULL,
+                plan            TEXT NOT NULL,
+                expires_at      TEXT NOT NULL,
+                client_username TEXT DEFAULT '',
+                activated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
         """)
         await db.commit()
 
@@ -666,6 +689,87 @@ async def get_admin_stats() -> dict:
             stats["pending_withdrawals"] = (await cur.fetchone())[0]
 
         return stats
+
+
+# ── License key ledger (developer's issued keys) ──────────────────────────────
+
+async def create_license_key(key: str, plan: str, client_username: str,
+                              client_company: str, duration_label: str,
+                              expires_at: str):
+    """Store a newly generated license key in the developer ledger."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """INSERT INTO license_keys
+               (key, plan, client_username, client_company, duration_label, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (key, plan, client_username, client_company, duration_label, expires_at)
+        )
+        await db.commit()
+
+
+async def get_license_key(key: str) -> dict | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM license_keys WHERE key = ?", (key.strip().upper(),)
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+
+async def revoke_license_key(key: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE license_keys SET is_active = 0 WHERE key = ?",
+            (key.strip().upper(),)
+        )
+        await db.commit()
+
+
+async def extend_license_key(key: str, new_expiry: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE license_keys SET expires_at = ?, is_active = 1 WHERE key = ?",
+            (new_expiry, key.strip().upper())
+        )
+        await db.commit()
+
+
+async def get_all_license_keys() -> list[dict]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM license_keys ORDER BY created_at DESC"
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
+# ── Active bot license (singleton for this bot instance) ─────────────────────
+
+async def activate_bot_license(key: str, plan: str, expires_at: str,
+                                client_username: str = ""):
+    """Upsert the singleton bot_license row."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """INSERT INTO bot_license (id, key, plan, expires_at, client_username)
+               VALUES (1, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 key=excluded.key, plan=excluded.plan,
+                 expires_at=excluded.expires_at,
+                 client_username=excluded.client_username,
+                 activated_at=CURRENT_TIMESTAMP""",
+            (key, plan, expires_at, client_username)
+        )
+        await db.commit()
+
+
+async def get_bot_license() -> dict | None:
+    """Return the active bot_license row, or None if never activated."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM bot_license WHERE id = 1") as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
 
 
 async def get_leaderboard(limit: int = 10) -> list[dict]:

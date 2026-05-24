@@ -157,6 +157,20 @@ async def post_init(app: Application) -> None:
     await db.init_db()
     logger.info("Database initialised.")
 
+    # Log active license
+    from src import license as lic
+    lic_row = await db.get_bot_license()
+    if lic_row:
+        import datetime
+        exp  = datetime.date.fromisoformat(lic_row["expires_at"])
+        days = (exp - datetime.date.today()).days
+        if days > 0:
+            logger.info("License: %s plan — %d day(s) remaining", lic_row["plan"], days)
+        else:
+            logger.warning("License EXPIRED (%s) — features degraded to Basic", lic_row["expires_at"])
+    else:
+        logger.info("License: legacy mode (no plan activated — full access)")
+
     # Command menu (shown in Telegram client)
     await app.bot.set_my_commands([
         BotCommand("start",       "Welcome & instructions"),

@@ -33,6 +33,7 @@ from telegram.constants import ParseMode
 from . import database as db
 from .config import ADMIN_ID, CLAIM_COOLDOWN_MINUTES
 from . import messages
+from . import license as lic
 
 # ── Conversation states ───────────────────────────────────────────────────────
 ASK_REDDIT, ASK_CQS  = 0, 1   # /verify
@@ -149,6 +150,9 @@ async def cmd_verify(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Skip entirely if user is already approved (persistent verification)."""
     if update.effective_user.id == ADMIN_ID:
         await update.message.reply_text("Admins don't need to verify.")
+        return ConversationHandler.END
+
+    if not await lic.feature_gate(update, "user_verification"):
         return ConversationHandler.END
 
     user_row = await db.get_user(update.effective_user.id)
@@ -285,6 +289,8 @@ async def cmd_user_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await lic.feature_gate(update, "balance_system"):
+        return
     user_row = await db.get_user(update.effective_user.id)
     if not user_row:
         await update.message.reply_text("You don't have an account yet. Use /verify.")
@@ -309,6 +315,8 @@ async def cmd_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     Step 1: Check balance, show completed task history, ask for UPI ID.
     """
+    if not await lic.feature_gate(update, "withdraw_system"):
+        return ConversationHandler.END
     user     = update.effective_user
     user_row = await db.get_user(user.id)
 
@@ -429,6 +437,8 @@ async def withdraw_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 async def cmd_leaderboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await lic.feature_gate(update, "leaderboard"):
+        return
     rows = await db.get_leaderboard()
     if not rows:
         await update.message.reply_text(
@@ -455,6 +465,9 @@ async def cmd_leaderboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 async def cmd_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await lic.feature_gate(update, "claim_cooldown"):
+        return
+
     user_row = await db.get_user(update.effective_user.id)
 
     if not user_row or user_row["status"] != "approved":
@@ -501,6 +514,10 @@ async def callback_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # NOTE: Do NOT call query.answer() here — Telegram only honours the first
     # answer. All error checks below answer with show_alert=True so the popup
     # actually appears. The success path answers last with the confirmation text.
+
+    if not await lic.check("claim_cooldown"):
+        await query.answer("🔒 Requires Pro Plan. Use /plans to upgrade.", show_alert=True)
+        return
 
     user    = update.effective_user
     task_id = int(query.data.split("_")[1])
@@ -635,6 +652,10 @@ async def callback_taskdone(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query   = update.callback_query
     user    = update.effective_user
     task_id = int(query.data.split("_")[1])
+
+    if not await lic.check("dm_task_system"):
+        await query.answer("🔒 Requires Pro Plan. Use /plans to upgrade.", show_alert=True)
+        return ConversationHandler.END
 
     # Verify the user still owns an active claim on this task
     claim = await db.get_claim_for_task(task_id)
@@ -865,6 +886,92 @@ async def taskdone_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Subscription / license commands (public-facing)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def cmd_plans(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show all plans with features and pricing."""
+    lines = ["💼 <b>Reddit Task Bot — Subscription Plans</b>\n"]
+    for plan in lic.PLANS:
+        info = lic.PRICING[plan]
+        yearly_savings = (info["monthly"] * 12) - info["yearly"]
+        feat_list = "\n  ".join(f"• {f}" for f in info["features"])
+        lines.append(
+            f"{lic.PLAN_DISPLAY[plan]} — <i>{info['tagline']}</i>\n"
+            f"  💰 <b>${info['monthly']}/mo</b>  ·  ${info['yearly']}/yr "
+            f"(save ${yearly_savings})\n"
+            f"  {feat_list}\n"
+        )
+    lines.append("📩 /buy — how to get a key\n🔑 /activate — enter your key")
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def cmd_buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show purchase instructions."""
+    await update.message.reply_text(
+        "💳 <b>How to Get a License</b>\n\n"
+        "1. Choose your plan with /plans\n"
+        "2. Contact the developer to place an order\n"
+        "3. Receive your unique license key\n"
+        "4. Activate it with <code>/activate YOUR-KEY</code>\n\n"
+        "📋 <b>Pricing:</b>\n"
+        "  🟢 Basic      — $29/mo · $249/yr\n"
+        "  🔵 Pro        — $79/mo · $699/yr\n"
+        "  🟣 Enterprise — $149/mo · $999/yr\n\n"
+        "⭐ Yearly plans save up to 44%!\n\n"
+        "Use /renew to refresh an existing license.",
+        parse_mode=ParseMode.HTML
+    )
+
+
+async def cmd_myplan_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show this bot's current plan to any user."""
+    import datetime
+    row = await db.get_bot_license()
+    if not row:
+        await update.message.reply_text(
+            "⚪ No license activated on this bot.\n\n"
+            "Use /plans to see available plans.",
+            parse_mode=ParseMode.HTML
+        )
+        return
+    plan = row["plan"]
+    exp  = datetime.date.fromisoformat(row["expires_at"])
+    days = (exp - datetime.date.today()).days
+    status = f"✅ Active ({days} days left)" if days > 0 else "❌ Expired"
+    await update.message.reply_text(
+        f"🔑 <b>Bot License</b>\n\n"
+        f"Plan:    {lic.PLAN_DISPLAY.get(plan, plan.title())}\n"
+        f"Status:  {status}\n\n"
+        "Use /plans to see what each plan includes.",
+        parse_mode=ParseMode.HTML
+    )
+
+
+async def cmd_renew(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show renewal instructions."""
+    import datetime
+    row  = await db.get_bot_license()
+    base = ""
+    if row:
+        exp  = datetime.date.fromisoformat(row["expires_at"])
+        days = (exp - datetime.date.today()).days
+        plan = lic.PLAN_DISPLAY.get(row["plan"], row["plan"].title())
+        base = (
+            f"📋 Current: {plan} — "
+            + (f"expires in {days} day(s)\n\n" if days > 0 else "⚠️ <b>EXPIRED</b>\n\n")
+        )
+    await update.message.reply_text(
+        f"{base}"
+        "🔄 <b>How to Renew</b>\n\n"
+        "1. Contact the developer for a renewal key\n"
+        "2. Run <code>/activate YOUR-NEW-KEY</code>\n\n"
+        "The new license replaces the old one immediately.",
+        parse_mode=ParseMode.HTML
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # /clear — delete recent bot messages and show a fresh home screen
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -947,6 +1054,8 @@ async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 async def cmd_submit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await lic.feature_gate(update, "proof_submission"):
+        return
     user     = update.effective_user
     user_row = await db.get_user(user.id)
 
@@ -1118,4 +1227,10 @@ def register(app):
     app.add_handler(CommandHandler("balance",     cmd_balance))
     app.add_handler(CommandHandler("leaderboard", cmd_leaderboard))
     app.add_handler(CommandHandler("clear",       cmd_clear))
+    # License / subscription commands (public-facing)
+    # Note: /myplan is registered in handlers_admin for full admin details;
+    #       workers can use /plans to see features and /renew for status.
+    app.add_handler(CommandHandler("plans",  cmd_plans))
+    app.add_handler(CommandHandler("buy",    cmd_buy))
+    app.add_handler(CommandHandler("renew",  cmd_renew))
     app.add_handler(CallbackQueryHandler(callback_claim, pattern=r"^claim_\d+$"))

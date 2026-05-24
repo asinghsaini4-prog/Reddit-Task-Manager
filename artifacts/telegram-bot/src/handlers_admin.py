@@ -39,6 +39,7 @@ from telegram.constants import ParseMode
 from . import database as db
 from .config import ADMIN_ID
 from . import messages
+from . import license as lic
 
 
 # ── Guard decorator ───────────────────────────────────────────────────────────
@@ -529,6 +530,8 @@ async def cmd_rejectwithdraw(update: Update,
 # ── /pending ──────────────────────────────────────────────────────────────────
 @admin_only
 async def cmd_pending(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await lic.feature_gate(update, "pending_approval"):
+        return
     pending = await db.get_pending_users()
     if not pending:
         await update.message.reply_text("📭 No pending verification requests.")
@@ -566,6 +569,8 @@ async def cmd_pending(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ── /admin_stats ──────────────────────────────────────────────────────────────
 @admin_only
 async def cmd_admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await lic.feature_gate(update, "admin_analytics"):
+        return
     s = await db.get_admin_stats()
     await update.message.reply_text(
         f"📊 <b>Admin Dashboard</b>\n"
@@ -585,6 +590,8 @@ async def cmd_admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @admin_only
 async def cmd_strike(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Usage: /strike <telegram_id> [reason]"""
+    if not await lic.feature_gate(update, "strike_system"):
+        return
     args = context.args
     if not args:
         await update.message.reply_text(
@@ -662,6 +669,8 @@ async def cmd_unblacklist(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ── /setaccounts ──────────────────────────────────────────────────────────────
 @admin_only
 async def cmd_setaccounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await lic.feature_gate(update, "setaccounts"):
+        return
     args = context.args
     if len(args) != 2:
         await update.message.reply_text(
@@ -703,6 +712,8 @@ async def cmd_log(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ── /broadcast ────────────────────────────────────────────────────────────────
 @admin_only
 async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await lic.feature_gate(update, "broadcast"):
+        return
     if not context.args:
         await update.message.reply_text(
             "Usage: <code>/broadcast Your message here</code>",
@@ -853,6 +864,8 @@ async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     All data is already persisted in SQLite so nothing is lost.
     The Replit workflow manager will automatically relaunch the process.
     """
+    if not await lic.feature_gate(update, "bot_restart"):
+        return
     await update.message.reply_text(
         "🔄 <b>Bot is restarting…</b>\n\n"
         "All data has been saved. The bot will be back online in a few seconds.",
@@ -892,6 +905,259 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ── Register ──────────────────────────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════════════════════════
+# License management commands (admin-only)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@admin_only
+async def cmd_genkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Generate a new license key and store it in the ledger.
+    Usage: /genkey <plan> <months|yearly> [@client_username] [company name]
+    """
+    import datetime
+    args = context.args
+    if len(args) < 2:
+        await update.message.reply_text(
+            "🔑 <b>Generate License Key</b>\n\n"
+            "Usage: <code>/genkey &lt;plan&gt; &lt;months|yearly&gt; [@client] [company]</code>\n\n"
+            "Plans: <code>basic</code> · <code>pro</code> · <code>enterprise</code>\n"
+            "Examples:\n"
+            "  <code>/genkey pro 3 @alice_corp Alice Corp</code>\n"
+            "  <code>/genkey enterprise yearly @bigclient</code>\n"
+            "  <code>/genkey basic 1</code>",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    plan = args[0].lower()
+    if plan not in lic.PLANS:
+        await update.message.reply_text(
+            f"❌ Invalid plan. Choose: {', '.join(lic.PLANS)}"
+        )
+        return
+
+    duration_raw = args[1].lower()
+    if duration_raw == "yearly":
+        months, duration_label = 12, "yearly"
+    else:
+        try:
+            months = int(duration_raw)
+            duration_label = f"{months}mo"
+        except ValueError:
+            await update.message.reply_text("❌ Duration must be a number of months or 'yearly'.")
+            return
+
+    client_username = args[2].lstrip("@") if len(args) > 2 else ""
+    client_company  = " ".join(args[3:])    if len(args) > 3 else ""
+
+    expiry_date = datetime.date.today() + datetime.timedelta(days=30 * months)
+    key         = lic.generate_key(plan, expiry_date)
+
+    await db.create_license_key(
+        key, plan, client_username, client_company,
+        duration_label, expiry_date.isoformat()
+    )
+
+    await update.message.reply_text(
+        f"✅ <b>License key generated!</b>\n\n"
+        f"<code>{key}</code>\n\n"
+        f"Plan:    {lic.PLAN_DISPLAY[plan]}\n"
+        f"Expires: <b>{expiry_date}</b>  ({duration_label})\n"
+        f"Client:  @{client_username or '—'}\n"
+        f"Company: {client_company or '—'}\n\n"
+        "Share this key with the client. They activate with:\n"
+        "<code>/activate KEY-HERE</code>",
+        parse_mode=ParseMode.HTML
+    )
+
+
+@admin_only
+async def cmd_revokekey(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Revoke a license key. Usage: /revokekey <KEY>"""
+    if not context.args:
+        await update.message.reply_text(
+            "Usage: <code>/revokekey &lt;KEY&gt;</code>", parse_mode=ParseMode.HTML
+        )
+        return
+    key = context.args[0].strip().upper()
+    row = await db.get_license_key(key)
+    if not row:
+        await update.message.reply_text("❌ Key not found in ledger.")
+        return
+    await db.revoke_license_key(key)
+    await update.message.reply_text(
+        f"🚫 <b>Key revoked.</b>\n\n"
+        f"<code>{key}</code>\n"
+        f"Plan: {lic.PLAN_DISPLAY.get(row['plan'], row['plan'].title())}  |  "
+        f"Client: @{row['client_username'] or '—'}",
+        parse_mode=ParseMode.HTML
+    )
+
+
+@admin_only
+async def cmd_extendkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Extend a license key by N months. Usage: /extendkey <KEY> <months>"""
+    import datetime
+    if len((context.args or [])) < 2:
+        await update.message.reply_text(
+            "Usage: <code>/extendkey &lt;KEY&gt; &lt;months&gt;</code>",
+            parse_mode=ParseMode.HTML
+        )
+        return
+    key = context.args[0].strip().upper()
+    try:
+        extra = int(context.args[1])
+    except ValueError:
+        await update.message.reply_text("❌ Months must be a number.")
+        return
+    row = await db.get_license_key(key)
+    if not row:
+        await update.message.reply_text("❌ Key not found in ledger.")
+        return
+    base       = max(datetime.date.fromisoformat(row["expires_at"]),
+                     datetime.date.today())
+    new_expiry = (base + datetime.timedelta(days=30 * extra)).isoformat()
+    await db.extend_license_key(key, new_expiry)
+    await update.message.reply_text(
+        f"✅ <b>Key extended!</b>\n\n"
+        f"<code>{key}</code>\n"
+        f"New expiry: <b>{new_expiry}</b>  (+{extra} months)",
+        parse_mode=ParseMode.HTML
+    )
+
+
+@admin_only
+async def cmd_clients(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """List all issued license keys with status."""
+    import datetime
+    keys = await db.get_all_license_keys()
+    if not keys:
+        await update.message.reply_text("📭 No license keys generated yet. Use /genkey.")
+        return
+
+    today = datetime.date.today()
+    lines = ["🗝️ <b>Issued License Keys</b>\n"]
+    for k in keys:
+        exp       = datetime.date.fromisoformat(k["expires_at"])
+        days_left = (exp - today).days
+        if not k["is_active"]:
+            status = "🚫 Revoked"
+        elif days_left < 0:
+            status = f"❌ Expired ({abs(days_left)}d ago)"
+        elif days_left <= 7:
+            status = f"⚠️ {days_left}d left"
+        else:
+            status = f"✅ {days_left}d left"
+        lines.append(
+            f"<code>{k['key']}</code>\n"
+            f"  {lic.PLAN_DISPLAY.get(k['plan'], k['plan'])} · "
+            f"@{k['client_username'] or '—'}"
+            f"{' · ' + k['client_company'] if k['client_company'] else ''}\n"
+            f"  {status}  ·  Exp: {k['expires_at']}\n"
+        )
+    text = "\n".join(lines)
+    if len(text) > 4000:
+        text = text[:4000] + "\n…(truncated, use /clients for full list)"
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+
+
+@admin_only
+async def cmd_activate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Activate this bot with a license key. Usage: /activate <KEY>
+    Run with no key to see current license status.
+    """
+    import datetime
+    if not context.args:
+        row = await db.get_bot_license()
+        if row:
+            exp  = datetime.date.fromisoformat(row["expires_at"])
+            days = (exp - datetime.date.today()).days
+            await update.message.reply_text(
+                f"🔑 <b>Current Bot License</b>\n\n"
+                f"Key:     <code>{row['key']}</code>\n"
+                f"Plan:    {lic.PLAN_DISPLAY.get(row['plan'], row['plan'].title())}\n"
+                f"Expires: {row['expires_at']}  "
+                f"({'✅ ' + str(days) + 'd remaining' if days > 0 else '❌ EXPIRED'})\n\n"
+                "To activate a new key: <code>/activate YOUR-KEY</code>",
+                parse_mode=ParseMode.HTML
+            )
+        else:
+            await update.message.reply_text(
+                "⚪ No license activated.\n"
+                "Bot is in legacy mode (full access).\n\n"
+                "Activate with: <code>/activate YOUR-KEY</code>",
+                parse_mode=ParseMode.HTML
+            )
+        return
+
+    key    = context.args[0].strip().upper()
+    parsed = lic.parse_key(key)
+    if not parsed:
+        await update.message.reply_text(
+            "❌ <b>Invalid license key.</b>\n\n"
+            "Check format: <code>PLAN-YYYYMMDD-RAND6-SIG8</code>",
+            parse_mode=ParseMode.HTML
+        )
+        return
+    if parsed["is_expired"]:
+        await update.message.reply_text(
+            f"❌ <b>This key expired on {parsed['expires_at']}.</b>\n\n"
+            "Use /renew or contact the developer for a new key.",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    await db.activate_bot_license(key, parsed["plan"], parsed["expires_at"].isoformat())
+    days = (parsed["expires_at"] - datetime.date.today()).days
+    await update.message.reply_text(
+        f"🎉 <b>License activated!</b>\n\n"
+        f"Plan:    {lic.PLAN_DISPLAY[parsed['plan']]}\n"
+        f"Expires: {parsed['expires_at']}  ({days} days)\n\n"
+        "Feature gates are now active. Use /myplan to review unlocked features.",
+        parse_mode=ParseMode.HTML
+    )
+
+
+@admin_only
+async def cmd_myplan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show current bot license and all unlocked features."""
+    import datetime
+    row = await db.get_bot_license()
+    if not row:
+        await update.message.reply_text(
+            "⚪ <b>No license activated.</b>\n\n"
+            "Bot is in <b>legacy mode</b> — full access, no restrictions.\n\n"
+            "Generate a key: <code>/genkey &lt;plan&gt; &lt;months&gt;</code>\n"
+            "Activate a key: <code>/activate &lt;KEY&gt;</code>",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    plan  = row["plan"]
+    exp   = datetime.date.fromisoformat(row["expires_at"])
+    days  = (exp - datetime.date.today()).days
+    feats = lic.PLAN_FEATURES.get(plan, set())
+    status_icon = "✅" if days > 0 else "❌"
+    status_text = f"{days}d remaining" if days > 0 else "EXPIRED — degraded to Basic"
+
+    # Group features nicely
+    feat_lines = "  " + "\n  ".join(f"✓ {f}" for f in sorted(feats))
+
+    await update.message.reply_text(
+        f"🔑 <b>Bot License</b>\n"
+        f"{'─' * 30}\n"
+        f"Plan:    {lic.PLAN_DISPLAY.get(plan, plan.title())}\n"
+        f"Key:     <code>{row['key']}</code>\n"
+        f"Expires: {row['expires_at']}\n"
+        f"Status:  {status_icon} {status_text}\n\n"
+        f"<b>Unlocked features ({len(feats)}):</b>\n"
+        f"{feat_lines}",
+        parse_mode=ParseMode.HTML
+    )
+
+
 def register(app):
     """Attach all admin handlers to the Application."""
 
@@ -925,6 +1191,13 @@ def register(app):
     app.add_handler(CommandHandler("rejectwithdraw",  cmd_rejectwithdraw))
     app.add_handler(CommandHandler("openclaims",      cmd_openclaims))
     app.add_handler(CommandHandler("closeclaims",     cmd_closeclaims))
+    # License management
+    app.add_handler(CommandHandler("genkey",      cmd_genkey))
+    app.add_handler(CommandHandler("revokekey",   cmd_revokekey))
+    app.add_handler(CommandHandler("extendkey",   cmd_extendkey))
+    app.add_handler(CommandHandler("clients",     cmd_clients))
+    app.add_handler(CommandHandler("activate",    cmd_activate))
+    app.add_handler(CommandHandler("myplan",      cmd_myplan))
     # /clear is registered in handlers_user — works for admin too since cmd_clear
     # checks user.id == ADMIN_ID and shows the appropriate home screen.
 

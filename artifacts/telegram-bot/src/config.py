@@ -12,3 +12,8 @@ ADMIN_ID: int = int(os.environ["ADMIN_TELEGRAM_ID"])
 
 # Claim cooldown window in minutes
 CLAIM_COOLDOWN_MINUTES: int = 30
+
+# License signing secret — used to sign and validate license keys.
+# Must be identical on all bot instances that share the same key space.
+# Change this before distributing your bot to clients.
+SESSION_SECRET: str = os.environ.get("SESSION_SECRET", "REDDIT_TASK_BOT_LICENSE_V1")
