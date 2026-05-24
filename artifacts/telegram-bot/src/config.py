@@ -19,7 +19,7 @@ CLAIM_COOLDOWN_MINUTES: int = 30
 SESSION_SECRET: str = os.environ.get("SESSION_SECRET", "REDDIT_TASK_BOT_LICENSE_V1")
 
 # Admin Telegram username shown in /buy (include the @ sign)
-ADMIN_USERNAME: str = os.environ.get("ADMIN_USERNAME", "@admin")
+ADMIN_USERNAME: str = os.environ.get("ADMIN_USERNAME", "@arshdeep_singhh")
 
 # UPI ID shown in the /buy payment screen
-UPI_ID: str = os.environ.get("UPI_ID", "admin@upi")
+UPI_ID: str = os.environ.get("UPI_ID", "asinghsaini4@okaxis")
