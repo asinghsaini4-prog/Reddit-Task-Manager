@@ -31,7 +31,7 @@ from telegram.ext import (
 from telegram.constants import ParseMode
 
 from . import database as db
-from .config import ADMIN_ID, CLAIM_COOLDOWN_MINUTES
+from .config import ADMIN_ID, CLAIM_COOLDOWN_MINUTES, ADMIN_USERNAME, UPI_ID
 from . import messages
 from . import license as lic
 
@@ -40,6 +40,8 @@ ASK_REDDIT, ASK_CQS  = 0, 1   # /verify
 ASK_UPI_ID           = 2       # /withdraw
 ASK_PROOF_URL        = 3       # taskdone — step 1: Reddit link
 ASK_PROOF_SCREENSHOT = 4       # taskdone — step 2: screenshot
+ASK_TXN_ID           = 5       # /buy — step 1: transaction ID
+ASK_PAYMENT_PROOF    = 6       # /buy — step 2: payment screenshot
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -907,21 +909,138 @@ async def cmd_plans(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Show purchase instructions."""
+    """Show UPI payment screen with Verify / Cancel buttons."""
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ I've Paid — Verify Now", callback_data="buy_verify")],
+        [InlineKeyboardButton("❌ Cancel",                 callback_data="buy_cancel")],
+    ])
     await update.message.reply_text(
-        "💳 <b>How to Get a License</b>\n\n"
-        "1. Choose your plan with /plans\n"
-        "2. Contact the developer to place an order\n"
-        "3. Receive your unique license key\n"
-        "4. Activate it with <code>/activate YOUR-KEY</code>\n\n"
+        "💳 <b>Purchase a License</b>\n\n"
         "📋 <b>Pricing:</b>\n"
-        "  🟢 Basic      — $29/mo · $249/yr\n"
-        "  🔵 Pro        — $79/mo · $699/yr\n"
-        "  🟣 Enterprise — $149/mo · $999/yr\n\n"
-        "⭐ Yearly plans save up to 44%!\n\n"
-        "Use /renew to refresh an existing license.",
+        "  🟢 Basic      — $29/mo  ·  $249/yr\n"
+        "  🔵 Pro        — $79/mo  ·  $699/yr\n"
+        "  🟣 Enterprise — $149/mo ·  $999/yr\n\n"
+        "──────────────────────\n"
+        f"📲 <b>Pay via UPI:</b>  <code>{UPI_ID}</code>\n"
+        f"👤 <b>Contact admin:</b>  {ADMIN_USERNAME}\n"
+        "──────────────────────\n\n"
+        "After paying, tap <b>✅ I've Paid — Verify Now</b> and send your "
+        "transaction ID + payment screenshot for instant verification.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=keyboard
+    )
+
+
+# ── /buy payment verification conversation ────────────────────────────────────
+
+async def callback_buy_verify(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """User tapped 'I've Paid — Verify Now'."""
+    query = update.callback_query
+    await query.answer()
+    await query.message.reply_text(
+        "📝 <b>Step 1 of 2 — Transaction ID</b>\n\n"
+        "Please send your <b>Transaction ID / UTR number</b> "
+        "from your UPI payment app.\n\n"
+        "Example: <code>427815693021</code>",
         parse_mode=ParseMode.HTML
     )
+    return ASK_TXN_ID
+
+
+async def buy_received_txn_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Store the transaction ID and ask for screenshot."""
+    txn_id = update.message.text.strip()
+    if not txn_id:
+        await update.message.reply_text("❌ Please send your transaction ID.")
+        return ASK_TXN_ID
+
+    context.user_data["buy_txn_id"] = txn_id
+    await update.message.reply_text(
+        "📸 <b>Step 2 of 2 — Payment Screenshot</b>\n\n"
+        "Now send a <b>screenshot</b> of the payment confirmation "
+        "from your UPI app (Google Pay, PhonePe, Paytm, etc.).",
+        parse_mode=ParseMode.HTML
+    )
+    return ASK_PAYMENT_PROOF
+
+
+async def buy_received_proof(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Receive the payment screenshot, forward everything to the admin,
+    and thank the user.
+    """
+    user   = update.effective_user
+    txn_id = context.user_data.get("buy_txn_id", "—")
+
+    # Accept photo or a document (some users forward as file)
+    has_media = bool(update.message.photo or update.message.document)
+    if not has_media:
+        await update.message.reply_text(
+            "❌ Please send the screenshot as a <b>photo</b> (not a file).",
+            parse_mode=ParseMode.HTML
+        )
+        return ASK_PAYMENT_PROOF
+
+    # Build admin notification caption
+    uname   = f"@{user.username}" if user.username else f"ID {user.id}"
+    caption = (
+        f"💳 <b>New Payment Verification Request</b>\n\n"
+        f"👤 User:  {uname}  (ID: <code>{user.id}</code>)\n"
+        f"🔖 Name:  {user.full_name}\n"
+        f"🧾 TXN:   <code>{txn_id}</code>\n\n"
+        "Verify the payment and send the user their license key using:\n"
+        f"<code>/genkey &lt;plan&gt; &lt;months&gt; @{user.username or user.id}</code>"
+    )
+
+    # Forward screenshot to admin
+    try:
+        if update.message.photo:
+            await update.message.bot.send_photo(
+                chat_id   = ADMIN_ID,
+                photo     = update.message.photo[-1].file_id,
+                caption   = caption,
+                parse_mode= ParseMode.HTML
+            )
+        else:
+            await update.message.bot.send_document(
+                chat_id   = ADMIN_ID,
+                document  = update.message.document.file_id,
+                caption   = caption,
+                parse_mode= ParseMode.HTML
+            )
+    except Exception:
+        pass  # Don't block user-facing flow if admin send fails
+
+    context.user_data.clear()
+    await update.message.reply_text(
+        "✅ <b>Payment proof submitted!</b>\n\n"
+        f"Your transaction ID <code>{txn_id}</code> and screenshot "
+        "have been sent to the admin.\n\n"
+        f"They will verify and reach out to you directly: {ADMIN_USERNAME}\n\n"
+        "You'll receive your license key once verified. "
+        "Use <code>/activate YOUR-KEY</code> to unlock your plan.",
+        parse_mode=ParseMode.HTML
+    )
+    return ConversationHandler.END
+
+
+async def callback_buy_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """User tapped Cancel on the buy screen."""
+    query = update.callback_query
+    await query.answer("Cancelled.")
+    await query.message.reply_text(
+        "❌ Purchase cancelled.\n\n"
+        "Run /buy any time when you're ready, or /plans to compare options."
+    )
+    context.user_data.clear()
+    return ConversationHandler.END
+
+
+async def buy_cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Text /cancel during buy flow."""
+    context.user_data.clear()
+    await update.message.reply_text("Purchase cancelled. Use /buy to restart.")
+    return ConversationHandler.END
 
 
 async def cmd_myplan_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1227,6 +1346,24 @@ def register(app):
     app.add_handler(CommandHandler("balance",     cmd_balance))
     app.add_handler(CommandHandler("leaderboard", cmd_leaderboard))
     app.add_handler(CommandHandler("clear",       cmd_clear))
+    # /buy — payment verification conversation
+    app.add_handler(ConversationHandler(
+        entry_points = [CallbackQueryHandler(callback_buy_verify, pattern=r"^buy_verify$")],
+        states = {
+            ASK_TXN_ID:        [MessageHandler(filters.TEXT & ~filters.COMMAND, buy_received_txn_id)],
+            ASK_PAYMENT_PROOF: [
+                MessageHandler(filters.PHOTO,                            buy_received_proof),
+                MessageHandler(filters.Document.ALL & ~filters.COMMAND,  buy_received_proof),
+            ],
+        },
+        fallbacks = [
+            CallbackQueryHandler(callback_buy_cancel, pattern=r"^buy_cancel$"),
+            CommandHandler("cancel", buy_cancel_cmd),
+        ],
+    ))
+    # Cancel button on the /buy info screen (outside conversation)
+    app.add_handler(CallbackQueryHandler(callback_buy_cancel, pattern=r"^buy_cancel$"))
+
     # License / subscription commands (public-facing)
     # Note: /myplan is registered in handlers_admin for full admin details;
     #       workers can use /plans to see features and /renew for status.

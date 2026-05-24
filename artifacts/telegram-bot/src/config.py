@@ -17,3 +17,9 @@ CLAIM_COOLDOWN_MINUTES: int = 30
 # Must be identical on all bot instances that share the same key space.
 # Change this before distributing your bot to clients.
 SESSION_SECRET: str = os.environ.get("SESSION_SECRET", "REDDIT_TASK_BOT_LICENSE_V1")
+
+# Admin Telegram username shown in /buy (include the @ sign)
+ADMIN_USERNAME: str = os.environ.get("ADMIN_USERNAME", "@admin")
+
+# UPI ID shown in the /buy payment screen
+UPI_ID: str = os.environ.get("UPI_ID", "admin@upi")

@@ -410,7 +410,7 @@ async def create_task(task_type: str, description: str, reddit_url: str,
                  task_payout, status)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft')
         """, (task_type, description, reddit_url, target_channel,
-              random_comment, real_content, edit_after_hours, payout))
+              random_comment, real_content, edit_after_hours, task_payout))
         await db.commit()
         return cur.lastrowid
 
