@@ -28,6 +28,8 @@ Callbacks:
 """
 
 import os
+import functools
+import aiosqlite
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -46,6 +48,7 @@ from . import license as lic
 
 def admin_only(func):
     """Silently ignore commands from non-admin users."""
+    @functools.wraps(func)
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if update.effective_user.id != ADMIN_ID:
             return
@@ -425,8 +428,8 @@ async def callback_wdone(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     wid  = int(query.data.split("_")[1])
     # Fetch withdrawal to know how much to deduct
-    async with __import__("aiosqlite").connect(db.DB_PATH) as conn:
-        conn.row_factory = __import__("aiosqlite").Row
+    async with aiosqlite.connect(db.DB_PATH) as conn:
+        conn.row_factory = aiosqlite.Row
         async with conn.execute(
             "SELECT * FROM withdrawals WHERE id = ?", (wid,)
         ) as cur:
@@ -495,9 +498,8 @@ async def cmd_rejectwithdraw(update: Update,
 
     reason = " ".join(args[1:])
 
-    import aiosqlite as _aio
-    async with _aio.connect(db.DB_PATH) as conn:
-        conn.row_factory = _aio.Row
+    async with aiosqlite.connect(db.DB_PATH) as conn:
+        conn.row_factory = aiosqlite.Row
         async with conn.execute(
             "SELECT * FROM withdrawals WHERE id = ?", (wid,)
         ) as cur:
@@ -686,7 +688,9 @@ async def cmd_setaccounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Invalid arguments. Count must be 1 or 2.")
         return
 
-    await db.set_user_status(uid, "approved", reddit_accounts=count)
+    # Use update_reddit_accounts so we only change the account count —
+    # NOT the approval status (avoids accidentally approving pending users).
+    await db.update_reddit_accounts(uid, count)
     await update.message.reply_text(
         f"✅ User <code>{uid}</code> now has <b>{count}</b> approved Reddit account(s).",
         parse_mode=ParseMode.HTML
@@ -766,7 +770,7 @@ async def cmd_openclaims(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not task:
         await update.message.reply_text(f"❌ Task #{task_id} not found.")
         return
-    if task["status"] not in ("open", "draft"):
+    if task["status"] not in ("open", "draft", "claimed"):
         await update.message.reply_text(
             f"❌ Task #{task_id} is already {task['status']} — can't change claiming."
         )

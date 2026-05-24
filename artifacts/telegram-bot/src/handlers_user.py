@@ -391,6 +391,16 @@ async def cmd_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return ConversationHandler.END
 
+    # Block duplicate pending withdrawal requests
+    if await db.has_pending_withdrawal(user.id):
+        await update.message.reply_text(
+            "⏳ <b>You already have a pending withdrawal request.</b>\n\n"
+            "Please wait for the admin to process it before submitting a new one.\n\n"
+            "Contact admin if it's been too long: " + ADMIN_USERNAME,
+            parse_mode=ParseMode.HTML
+        )
+        return ConversationHandler.END
+
     # Build completed task list to show worker
     completed = await db.get_user_completed_tasks(user.id)
     task_lines = []

@@ -167,7 +167,10 @@ async def init_db():
 
 async def upsert_user(telegram_id: int, username: str,
                       reddit_profile: str, cqs_proof: str):
-    """Insert or update a user's verification application."""
+    """
+    Insert or update a user's verification application.
+    Never downgrades an already-approved user back to 'pending'.
+    """
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
             INSERT INTO users (telegram_id, username, reddit_profile, cqs_proof, status)
@@ -176,7 +179,10 @@ async def upsert_user(telegram_id: int, username: str,
                 username       = excluded.username,
                 reddit_profile = excluded.reddit_profile,
                 cqs_proof      = excluded.cqs_proof,
-                status         = 'pending'
+                status         = CASE
+                                   WHEN status = 'approved' THEN 'approved'
+                                   ELSE 'pending'
+                                 END
         """, (telegram_id, username, reddit_profile, cqs_proof))
         await db.commit()
 
@@ -339,6 +345,17 @@ async def deduct_wallet_balance(telegram_id: int, amount: float):
 
 # ── Withdrawals ───────────────────────────────────────────────────────────────
 
+async def has_pending_withdrawal(telegram_id: int) -> bool:
+    """Return True if the user already has a pending withdrawal in flight."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT COUNT(*) FROM withdrawals WHERE telegram_id = ? AND status = 'pending'",
+            (telegram_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            return (row[0] or 0) > 0
+
+
 async def create_withdrawal(telegram_id: int, amount: float,
                             upi_id: str = "") -> int:
     """Insert a withdrawal request (with UPI ID) and return its ID."""
@@ -348,6 +365,15 @@ async def create_withdrawal(telegram_id: int, amount: float,
         """, (telegram_id, amount, upi_id))
         await db.commit()
         return cur.lastrowid
+
+
+async def update_reddit_accounts(telegram_id: int, reddit_accounts: int):
+    """Update only the reddit_accounts count — does NOT touch status."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            UPDATE users SET reddit_accounts = ? WHERE telegram_id = ?
+        """, (reddit_accounts, telegram_id))
+        await db.commit()
 
 
 async def get_user_completed_tasks(telegram_id: int) -> list[dict]:
