@@ -384,9 +384,12 @@ async def cmd_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
 
     balance = user_row.get("wallet_balance", 0) or 0
-    if balance <= 0:
+    if balance < 50:
         await update.message.reply_text(
-            "💰 Your wallet balance is <b>₹0</b>. Complete tasks to earn!",
+            f"💰 <b>Minimum withdrawal is ₹50.</b>\n\n"
+            f"Your current balance: <b>₹{balance:.2f}</b>\n"
+            f"You need <b>₹{max(0, 50 - balance):.2f}</b> more to withdraw.\n\n"
+            "Complete more tasks to reach the minimum!",
             parse_mode=ParseMode.HTML
         )
         return ConversationHandler.END
