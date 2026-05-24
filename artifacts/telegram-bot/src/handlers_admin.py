@@ -925,6 +925,8 @@ def register(app):
     app.add_handler(CommandHandler("rejectwithdraw",  cmd_rejectwithdraw))
     app.add_handler(CommandHandler("openclaims",      cmd_openclaims))
     app.add_handler(CommandHandler("closeclaims",     cmd_closeclaims))
+    # /clear is registered in handlers_user — works for admin too since cmd_clear
+    # checks user.id == ADMIN_ID and shows the appropriate home screen.
 
     # Inline button callbacks
     app.add_handler(CallbackQueryHandler(callback_approve,    pattern=r"^approve[12]_\d+$"))

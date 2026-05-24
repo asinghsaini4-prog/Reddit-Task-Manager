@@ -19,6 +19,7 @@ Callbacks:
 
 import os
 import math
+import asyncio
 import datetime
 import aiosqlite
 
@@ -497,7 +498,9 @@ async def cmd_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def callback_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query   = update.callback_query
-    await query.answer()
+    # NOTE: Do NOT call query.answer() here — Telegram only honours the first
+    # answer. All error checks below answer with show_alert=True so the popup
+    # actually appears. The success path answers last with the confirmation text.
 
     user    = update.effective_user
     task_id = int(query.data.split("_")[1])
@@ -627,21 +630,21 @@ async def callback_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def callback_taskdone(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     Entry point: worker taps '✅ Task Done' in their DM task card.
-    Removes the button to prevent double-submission, then asks for Reddit link.
+    Validates ownership first, answers once, then removes button and asks for link.
     """
     query   = update.callback_query
-    await query.answer()
-
     user    = update.effective_user
     task_id = int(query.data.split("_")[1])
 
     # Verify the user still owns an active claim on this task
     claim = await db.get_claim_for_task(task_id)
     if not claim or claim["telegram_id"] != user.id:
-        await query.answer(
-            "This task isn't your active claim.", show_alert=True
-        )
+        # Answer with alert (first and only answer — shows the popup correctly)
+        await query.answer("🚫 This task isn't your active claim.", show_alert=True)
         return ConversationHandler.END
+
+    # Success — answer without alert, then proceed
+    await query.answer()
 
     # Disable the button so they can't tap it twice
     try:
@@ -862,6 +865,84 @@ async def taskdone_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# /clear — delete recent bot messages and show a fresh home screen
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Attempts to delete the last ~100 messages in this chat (bot messages only),
+    then shows a clean home screen. Works for both workers and admin.
+    """
+    user       = update.effective_user
+    chat_id    = update.effective_chat.id
+    current_id = update.message.message_id
+
+    # Delete the /clear command itself first
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    # Fire all deletes concurrently — Telegram silently rejects those it can't
+    # delete (non-bot messages, too-old messages) so errors are safe to ignore.
+    delete_tasks = [
+        context.bot.delete_message(chat_id=chat_id, message_id=mid)
+        for mid in range(current_id - 1, max(1, current_id - 120), -1)
+    ]
+    await asyncio.gather(*delete_tasks, return_exceptions=True)
+
+    # Show clean home screen appropriate for admin or worker
+    if user.id == ADMIN_ID:
+        await context.bot.send_message(
+            chat_id    = chat_id,
+            text       = (
+                "👑 <b>Admin Panel — Clean Slate</b>\n\n"
+                "/addtask — create a new task\n"
+                "/drafts — view queued drafts\n"
+                "/sendall — post all drafts\n"
+                "/pending — review verifications\n"
+                "/openclaims &lt;id&gt; — open a task for claiming\n"
+                "/closeclaims &lt;id&gt; — lock a task\n"
+                "/broadcast — message all workers\n"
+                "/admin_stats — analytics\n"
+                "/log — completed task log\n"
+                "/adminhelp — full command list"
+            ),
+            parse_mode = "HTML"
+        )
+    else:
+        user_row = await db.get_user(user.id)
+        status   = (user_row or {}).get("status", "unknown")
+
+        if status == "approved":
+            home_text = (
+                f"✨ <b>Chat cleared, {user.first_name}!</b>\n\n"
+                "/tasks — see open tasks\n"
+                "/mystatus — your account status\n"
+                "/balance — your wallet balance\n"
+                "/withdraw — request a payout\n"
+                "/verify — re-verify (if needed)"
+            )
+        elif status == "pending":
+            home_text = (
+                f"✨ <b>Chat cleared, {user.first_name}!</b>\n\n"
+                "⏳ Your verification is still <b>pending</b> admin review.\n"
+                "Use /mystatus to check."
+            )
+        else:
+            home_text = (
+                f"✨ <b>Chat cleared, {user.first_name}!</b>\n\n"
+                "Use /start to begin or /verify to apply as a worker."
+            )
+
+        await context.bot.send_message(
+            chat_id    = chat_id,
+            text       = home_text,
+            parse_mode = "HTML"
+        )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # /submit  (kept as a backup command for manual submission)
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -1036,4 +1117,5 @@ def register(app):
     app.add_handler(CommandHandler("user_stats",  cmd_user_stats))
     app.add_handler(CommandHandler("balance",     cmd_balance))
     app.add_handler(CommandHandler("leaderboard", cmd_leaderboard))
+    app.add_handler(CommandHandler("clear",       cmd_clear))
     app.add_handler(CallbackQueryHandler(callback_claim, pattern=r"^claim_\d+$"))
